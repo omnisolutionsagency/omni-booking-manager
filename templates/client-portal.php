@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
 <title>My Booking - <?php echo esc_html($biz); ?></title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;}

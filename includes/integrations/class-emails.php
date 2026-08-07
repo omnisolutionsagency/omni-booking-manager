@@ -10,6 +10,7 @@ class OBM_Integration_Emails {
         add_action('admin_menu', [$this, 'add_menu'], 99);
         add_action('admin_post_obm_save_email_template', [$this, 'save_template']);
         add_action('admin_post_obm_save_email_automation', [$this, 'save_automation']);
+        add_action('admin_post_obm_save_email_sender', [$this, 'save_sender']);
         add_action('wp_ajax_obm_send_email', [$this, 'ajax_send_email']);
         add_action('obm_lead_status_changed', [$this, 'on_status_change'], 10, 3);
         add_action('obm_check_scheduled_emails', [$this, 'process_scheduled']);
@@ -128,9 +129,36 @@ class OBM_Integration_Emails {
         $subject = str_replace(array_keys($tags), array_values($tags), $template->subject);
         $body = str_replace(array_keys($tags), array_values($tags), $template->body);
 
+        // Bug B: Strip CRLF from final subject to prevent mail header injection
+        // through merge-tag values.
+        $subject = preg_replace('/[\r\n]+/', ' ', $subject);
+
         $html_body = $this->build_html_email($subject, $body);
 
-        $headers = ['Content-Type: text/html; charset=UTF-8'];
+        // Bug A: Build well-formed From / Reply-To headers from saved options.
+        $admin_email = get_option('admin_email');
+
+        $from_name_raw = get_option('obm_email_from_name', obm_get('business_name', get_bloginfo('name')));
+        $from_name = wp_specialchars_decode(sanitize_text_field($from_name_raw));
+        $from_name = preg_replace('/[\r\n]+/', ' ', $from_name);
+
+        $from_address_raw = get_option('obm_email_from_address', $admin_email);
+        $from_address = sanitize_email($from_address_raw);
+        if (!is_email($from_address)) {
+            $from_address = $admin_email;
+        }
+
+        $reply_to_raw = get_option('obm_email_reply_to', $from_address);
+        $reply_to = sanitize_email($reply_to_raw);
+        if (!is_email($reply_to)) {
+            $reply_to = $admin_email;
+        }
+
+        $headers = [
+            'Content-Type: text/html; charset=UTF-8',
+            'From: ' . $from_name . ' <' . $from_address . '>',
+            'Reply-To: ' . $reply_to,
+        ];
         $sent = wp_mail($lead->email, $subject, $html_body, $headers);
 
         $wpdb->insert($p . 'email_log', [
@@ -162,7 +190,10 @@ class OBM_Integration_Emails {
     public function process_scheduled() {
         global $wpdb;
         $p = OBM_DB::get_prefix();
-        $today = date('Y-m-d');
+        // Site-local, not UTC: email_log.sent_at is written with
+        // current_time('mysql'), so the DATE(sent_at)=%s dedupe below must
+        // compare against the same clock or it can double-send near midnight.
+        $today = current_time('Y-m-d');
 
         if ($this->is_auto_enabled('reminders')) {
             $templates = $wpdb->get_results(
@@ -170,6 +201,11 @@ class OBM_Integration_Emails {
             );
 
             foreach ($templates as $t) {
+                // delay_days is NEGATIVE for reminders — it means "N days BEFORE
+                // the booking" (the seeds are -7 and -1, and abs() below relies
+                // on that). Only 0 is meaningless here; a `<= 0` guard would
+                // skip every reminder template that ships with the plugin.
+                if (intval($t->delay_days) === 0) continue;
                 $target_date = date('Y-m-d', strtotime($today . ' ' . abs($t->delay_days) . ' days'));
                 $leads = $wpdb->get_results($wpdb->prepare(
                     "SELECT * FROM {$p}leads WHERE requested_date=%s AND status='booked'", $target_date
@@ -191,7 +227,11 @@ class OBM_Integration_Emails {
                 "SELECT * FROM {$p}email_templates WHERE slug='deposit_reminder' AND active=1"
             );
             if ($dep_template) {
-                $cutoff = date('Y-m-d H:i:s', strtotime("-{$dep_template->delay_days} days"));
+                // Here delay_days is POSITIVE — "N days after the lead was
+                // created" — so <= 0 correctly means "not configured", unlike
+                // the reminder templates above which count backwards.
+                if (intval($dep_template->delay_days) <= 0) return;
+                $cutoff = gmdate('Y-m-d H:i:s', strtotime("-" . intval($dep_template->delay_days) . " days"));
                 $leads = $wpdb->get_results($wpdb->prepare(
                     "SELECT * FROM {$p}leads WHERE status='booked' AND payment_status='none' AND created_at <= %s", $cutoff
                 ));
@@ -237,6 +277,33 @@ class OBM_Integration_Emails {
         add_submenu_page('obm-dashboard', 'Email / CRM', 'Email / CRM', 'manage_options', 'obm-int-emails', [$this, 'render_settings']);
     }
 
+    public function save_sender() {
+        check_admin_referer('obm_email_sender_action');
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+
+        $admin_email = get_option('admin_email');
+
+        $from_name = wp_specialchars_decode(sanitize_text_field(wp_unslash($_POST['from_name'] ?? '')));
+        $from_name = preg_replace('/[\r\n]+/', ' ', $from_name);
+
+        $from_address = sanitize_email(wp_unslash($_POST['from_address'] ?? ''));
+        if (!is_email($from_address)) {
+            $from_address = $admin_email;
+        }
+
+        $reply_to = sanitize_email(wp_unslash($_POST['reply_to'] ?? ''));
+        if (!is_email($reply_to)) {
+            $reply_to = $from_address;
+        }
+
+        update_option('obm_email_from_name', $from_name);
+        update_option('obm_email_from_address', $from_address);
+        update_option('obm_email_reply_to', $reply_to);
+
+        wp_redirect(admin_url('admin.php?page=obm-int-emails&msg=sender_saved'));
+        exit;
+    }
+
     public function save_automation() {
         check_admin_referer('obm_email_automation_action');
         $auto = [
@@ -272,11 +339,44 @@ class OBM_Integration_Emails {
         ?>
         <div class="wrap obm-wrap">
         <h1>Email / CRM</h1>
-        <?php if (isset($_GET['msg'])): ?>
-        <div class="notice notice-success"><p><?php echo $_GET['msg'] === 'automation_saved' ? 'Automation settings saved.' : 'Template saved.'; ?></p></div>
+        <?php if (isset($_GET['msg'])):
+            $msg = $_GET['msg'];
+            $msg_text = 'Template saved.';
+            if ($msg === 'automation_saved') $msg_text = 'Automation settings saved.';
+            elseif ($msg === 'sender_saved') $msg_text = 'Sender settings saved.';
+        ?>
+        <div class="notice notice-success"><p><?php echo esc_html($msg_text); ?></p></div>
         <?php endif; ?>
 
         <?php if (!$editing): ?>
+        <h2>Sender</h2>
+        <p>These values are used as the <code>From</code> and <code>Reply-To</code> on every email this plugin sends.</p>
+        <?php
+            $admin_email = get_option('admin_email');
+            $sender_from_name = get_option('obm_email_from_name', obm_get('business_name', get_bloginfo('name')));
+            $sender_from_address = get_option('obm_email_from_address', $admin_email);
+            $sender_reply_to = get_option('obm_email_reply_to', $sender_from_address);
+        ?>
+        <form method="post" action="<?php echo admin_url('admin-post.php'); ?>">
+            <input type="hidden" name="action" value="obm_save_email_sender">
+            <?php wp_nonce_field('obm_email_sender_action'); ?>
+            <table class="form-table" style="max-width:700px;">
+            <tr>
+                <th><label for="obm_email_from_name">From Name</label></th>
+                <td><input type="text" id="obm_email_from_name" name="from_name" value="<?php echo esc_attr($sender_from_name); ?>" class="regular-text"></td>
+            </tr>
+            <tr>
+                <th><label for="obm_email_from_address">From Address</label></th>
+                <td><input type="email" id="obm_email_from_address" name="from_address" value="<?php echo esc_attr($sender_from_address); ?>" class="regular-text"></td>
+            </tr>
+            <tr>
+                <th><label for="obm_email_reply_to">Reply-To</label></th>
+                <td><input type="email" id="obm_email_reply_to" name="reply_to" value="<?php echo esc_attr($sender_reply_to); ?>" class="regular-text"></td>
+            </tr>
+            </table>
+            <p><input type="submit" class="button button-primary" value="Save Sender Settings"></p>
+        </form>
+        <hr>
         <h2>Automation</h2>
         <p>Toggle automatic emails on or off. When enabled, emails are sent automatically based on booking status changes and scheduling. You can always send emails manually from the lead detail panel.</p>
         <?php $auto = get_option('obm_email_automation', []); ?>

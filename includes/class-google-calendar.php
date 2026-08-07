@@ -14,20 +14,31 @@ class OBM_Google_Calendar {
 
     public function get_auth_url() {
         $redirect = admin_url('admin.php?page=obm-settings&obm_oauth=1');
+        // CSRF protection: per-user state stored in a short-lived transient and verified on callback
+        $state = wp_generate_password(32, false);
+        set_transient('obm_oauth_state_' . get_current_user_id(), $state, 10 * MINUTE_IN_SECONDS);
         $params = http_build_query([
             'client_id' => $this->get_client_id(),
             'redirect_uri' => $redirect,
             'response_type' => 'code',
-            'scope' => 'https://www.googleapis.com/auth/calendar',
+            'scope' => 'https://www.googleapis.com/auth/calendar.events',
             'access_type' => 'offline',
-            'prompt' => 'consent'
+            'prompt' => 'consent',
+            'state' => $state,
         ]);
         return 'https://accounts.google.com/o/oauth2/v2/auth?' . $params;
+    }
+
+    public function verify_oauth_state($state) {
+        $expected = get_transient('obm_oauth_state_' . get_current_user_id());
+        delete_transient('obm_oauth_state_' . get_current_user_id());
+        return $expected && is_string($state) && hash_equals($expected, $state);
     }
 
     public function handle_oauth_callback($code) {
         $redirect = admin_url('admin.php?page=obm-settings&obm_oauth=1');
         $response = wp_remote_post('https://oauth2.googleapis.com/token', [
+            'timeout' => 15,
             'body' => [
                 'code' => $code,
                 'client_id' => $this->get_client_id(),
@@ -39,22 +50,25 @@ class OBM_Google_Calendar {
         if (is_wp_error($response)) return false;
         $body = json_decode(wp_remote_retrieve_body($response), true);
         if (isset($body['access_token'])) {
-            update_option('obm_google_access_token', $body['access_token']);
+            update_option('obm_google_access_token', $body['access_token'], false);
             if (isset($body['refresh_token'])) {
-                update_option('obm_google_refresh_token', $body['refresh_token']);
+                update_option('obm_google_refresh_token', $body['refresh_token'], false);
             }
-            update_option('obm_google_token_expires', time() + $body['expires_in']);
+            update_option('obm_google_token_expires', time() + (int) ($body['expires_in'] ?? 3600), false);
             return true;
         }
         return false;
     }
 
-    private function refresh_token_if_needed() {
-        $expires = get_option('obm_google_token_expires', 0);
-        if (time() < $expires - 60) return true;
+    private function refresh_token_if_needed($force = false) {
+        if (!$force) {
+            $expires = get_option('obm_google_token_expires', 0);
+            if (time() < $expires - 60) return true;
+        }
         $refresh = $this->get_refresh_token();
         if (empty($refresh)) return false;
         $response = wp_remote_post('https://oauth2.googleapis.com/token', [
+            'timeout' => 15,
             'body' => [
                 'client_id' => $this->get_client_id(),
                 'client_secret' => $this->get_client_secret(),
@@ -65,8 +79,8 @@ class OBM_Google_Calendar {
         if (is_wp_error($response)) return false;
         $body = json_decode(wp_remote_retrieve_body($response), true);
         if (isset($body['access_token'])) {
-            update_option('obm_google_access_token', $body['access_token']);
-            update_option('obm_google_token_expires', time() + $body['expires_in']);
+            update_option('obm_google_access_token', $body['access_token'], false);
+            update_option('obm_google_token_expires', time() + (int) ($body['expires_in'] ?? 3600), false);
             return true;
         }
         return false;
@@ -75,16 +89,40 @@ class OBM_Google_Calendar {
     private function api_request($method, $endpoint, $body = null) {
         if (!$this->refresh_token_if_needed()) return false;
         $url = 'https://www.googleapis.com/calendar/v3/' . $endpoint;
-        $args = [
-            'method' => $method,
-            'headers' => [
-                'Authorization' => 'Bearer ' . $this->get_access_token(),
-                'Content-Type' => 'application/json'
-            ]
-        ];
-        if ($body) $args['body'] = json_encode($body);
-        $r = wp_remote_request($url, $args);
-        if (is_wp_error($r)) return false;
+        $build_args = function() use ($method, $body) {
+            $args = [
+                'method' => $method,
+                'timeout' => 15,
+                'headers' => [
+                    'Authorization' => 'Bearer ' . $this->get_access_token(),
+                    'Content-Type' => 'application/json'
+                ]
+            ];
+            if ($body) $args['body'] = json_encode($body);
+            return $args;
+        };
+        $r = wp_remote_request($url, $build_args());
+        if (is_wp_error($r)) {
+            error_log('OBM Google Calendar api_request transport error: ' . $r->get_error_message() . ' (' . $method . ' ' . $endpoint . ')');
+            return false;
+        }
+        $code = wp_remote_retrieve_response_code($r);
+        if ($code === 401) {
+            if (!$this->refresh_token_if_needed(true)) {
+                error_log('OBM Google Calendar api_request 401 and token refresh failed (' . $method . ' ' . $endpoint . ')');
+                return false;
+            }
+            $r = wp_remote_request($url, $build_args());
+            if (is_wp_error($r)) {
+                error_log('OBM Google Calendar api_request retry transport error: ' . $r->get_error_message() . ' (' . $method . ' ' . $endpoint . ')');
+                return false;
+            }
+            $code = wp_remote_retrieve_response_code($r);
+        }
+        if ($code < 200 || $code >= 300) {
+            error_log('OBM Google Calendar api_request HTTP ' . $code . ' (' . $method . ' ' . $endpoint . ')');
+            return false;
+        }
         return json_decode(wp_remote_retrieve_body($r), true);
     }
 
@@ -107,6 +145,9 @@ class OBM_Google_Calendar {
     }
 
     public function create_event($lead) {
+        if (!empty($lead->google_event_id)) {
+            return ['id' => $lead->google_event_id, 'deduplicated' => true];
+        }
         $cal = $this->get_calendar_id();
         $biz = obm_get('business_name', 'Booking');
         $desc = "Phone: {$lead->phone}\nEmail: {$lead->email}\n";

@@ -106,21 +106,53 @@ class OBM_Admin_Dashboard {
         <?php
     }
 
+    /** Build a dashboard URL preserving the current filter/search state. */
+    private function dash_url($overrides = []) {
+        $keep = [];
+        foreach (['status', 'waiver', 's', 'orderby', 'order'] as $k) {
+            if (isset($_GET[$k]) && $_GET[$k] !== '') $keep[$k] = sanitize_text_field(wp_unslash($_GET[$k]));
+        }
+        $args = array_merge(['page' => 'obm-dashboard'], $keep, $overrides);
+        $args = array_filter($args, function ($v) { return $v !== '' && $v !== null; });
+        return admin_url('admin.php?' . http_build_query($args));
+    }
+
+    /** Sortable column header that flips direction when it's the active sort. */
+    private function sort_link($key, $label) {
+        $cur = isset($_GET['orderby']) ? sanitize_text_field(wp_unslash($_GET['orderby'])) : 'date_of_entry';
+        $dir = (isset($_GET['order']) && strtoupper($_GET['order']) === 'ASC') ? 'ASC' : 'DESC';
+        $is_active = ($cur === $key);
+        $next = ($is_active && $dir === 'DESC') ? 'ASC' : 'DESC';
+        $arrow = $is_active ? ($dir === 'DESC' ? ' &darr;' : ' &uarr;') : '';
+        return '<a href="' . esc_url($this->dash_url(['orderby' => $key, 'order' => $next])) . '">'
+            . esc_html($label) . $arrow . '</a>';
+    }
+
     public function render_dashboard() {
         $status = isset($_GET['status']) ? sanitize_text_field($_GET['status']) : '';
         $waiver_filter = isset($_GET['waiver']) ? sanitize_text_field($_GET['waiver']) : '';
+        $search = isset($_GET['s']) ? sanitize_text_field(wp_unslash($_GET['s'])) : '';
+        $orderby = isset($_GET['orderby']) ? sanitize_text_field(wp_unslash($_GET['orderby'])) : 'date_of_entry';
+        $order = (isset($_GET['order']) && strtoupper($_GET['order']) === 'ASC') ? 'ASC' : 'DESC';
+
         $args = [];
         if ($status) $args['status'] = $status;
         if ($waiver_filter) $args['waiver_status'] = $waiver_filter;
+        if ($search !== '') $args['search'] = $search;
+        $args['orderby'] = $orderby;
+        $args['order'] = $order;
+
         $leads = OBM_DB::get_leads($args);
+        $match_count = count($leads);
         $staff_list = OBM_DB::get_staff();
         $staff_label = obm_get('staff_label', 'Staff');
         $durations = $this->get_duration_options();
+        // COUNT(*) rather than fetching every row four times.
         $counts = [
-            'proposed' => count(OBM_DB::get_leads(['status' => 'proposed'])),
-            'booked' => count(OBM_DB::get_leads(['status' => 'booked'])),
-            'declined' => count(OBM_DB::get_leads(['status' => 'declined'])),
-            'completed' => count(OBM_DB::get_leads(['status' => 'completed']))
+            'proposed' => OBM_DB::count_leads(['status' => 'proposed']),
+            'booked' => OBM_DB::count_leads(['status' => 'booked']),
+            'declined' => OBM_DB::count_leads(['status' => 'declined']),
+            'completed' => OBM_DB::count_leads(['status' => 'completed'])
         ];
         $waivers_active = class_exists('OBM_Integration_Waivers') && OBM_Integrations::get_instance()->is_active('waivers');
         $waiver_counts = [];
@@ -154,12 +186,42 @@ class OBM_Admin_Dashboard {
         </div>
         <?php $this->render_calendar(); ?>
         <h2 style="margin-top:20px;">Leads<?php if ($status) echo ' - ' . ucfirst($status); ?><?php if ($waiver_filter) echo ' - Waiver ' . ucfirst($waiver_filter); ?></h2>
+
+        <div class="obm-list-controls" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+            <form method="get" action="<?php echo esc_url(admin_url('admin.php')); ?>" style="display:flex;gap:6px;align-items:center;">
+                <input type="hidden" name="page" value="obm-dashboard">
+                <?php if ($status): ?><input type="hidden" name="status" value="<?php echo esc_attr($status); ?>"><?php endif; ?>
+                <?php if ($waiver_filter): ?><input type="hidden" name="waiver" value="<?php echo esc_attr($waiver_filter); ?>"><?php endif; ?>
+                <input type="hidden" name="orderby" value="<?php echo esc_attr($orderby); ?>">
+                <input type="hidden" name="order" value="<?php echo esc_attr($order); ?>">
+                <input type="search" name="s" value="<?php echo esc_attr($search); ?>"
+                       placeholder="Search name, email or phone&hellip;" style="min-width:260px;">
+                <input type="submit" class="button" value="Search">
+                <?php if ($search !== ''): ?>
+                    <a class="button" href="<?php echo esc_url($this->dash_url(['s' => null])); ?>">Clear</a>
+                <?php endif; ?>
+            </form>
+            <span class="description">
+                <?php if ($search !== ''): ?>
+                    <strong><?php echo (int) $match_count; ?></strong> match<?php echo $match_count === 1 ? '' : 'es'; ?>
+                    for &ldquo;<?php echo esc_html($search); ?>&rdquo;
+                <?php else: ?>
+                    <strong><?php echo (int) $match_count; ?></strong> lead<?php echo $match_count === 1 ? '' : 's'; ?>
+                <?php endif; ?>
+            </span>
+        </div>
+
         <table class="wp-list-table widefat fixed striped obm-table">
         <thead><tr>
-            <th>Name</th><th>Date</th><th>Time</th><th>Guests</th><th>Status</th><th>Payment</th><th><?php echo esc_html($staff_label); ?></th><th>Actions</th>
+            <th><?php echo $this->sort_link('name', 'Name'); ?></th>
+            <th><?php echo $this->sort_link('booking_date', 'Date'); ?></th>
+            <th>Time</th><th>Guests</th><th>Status</th><th>Payment</th>
+            <th><?php echo esc_html($staff_label); ?></th>
+            <th><?php echo $this->sort_link('date_of_entry', 'Received'); ?></th>
+            <th>Actions</th>
         </tr></thead><tbody>
         <?php if (empty($leads)): ?>
-            <tr><td colspan="8">No leads found.</td></tr>
+            <tr><td colspan="9"><?php echo $search !== '' ? 'No leads match that search.' : 'No leads found.'; ?></td></tr>
         <?php else: foreach ($leads as $l):
             $staff = $l->staff_id ? OBM_DB::get_staff_member($l->staff_id) : null;
             $dup = $l->duplicate_flag ? ' obm-duplicate' : '';
@@ -170,18 +232,33 @@ class OBM_Admin_Dashboard {
                 <?php if ($l->duplicate_flag): ?><span class="obm-dup-badge">DUP</span><?php endif; ?>
                 <br><small><?php echo esc_html($l->email); ?> | <?php echo esc_html($l->phone); ?></small>
             </td>
-            <td><?php echo esc_html($l->requested_date); ?>
-                <?php if ($l->backup_date): ?><br><small>Alt: <?php echo esc_html($l->backup_date); ?></small><?php endif; ?>
+            <td><?php
+                // Flag unusable dates instead of printing a bare 0000-00-00.
+                $rd = $l->requested_date;
+                if (!$rd || $rd === '0000-00-00') {
+                    echo '<span style="color:#d63638;font-weight:600;">No date set</span>';
+                } else {
+                    echo esc_html($rd);
+                }
+            ?>
+                <?php if ($l->backup_date && $l->backup_date !== '0000-00-00'): ?><br><small>Alt: <?php echo esc_html($l->backup_date); ?></small><?php endif; ?>
             </td>
             <td><?php echo $l->start_time ? esc_html($l->start_time) : '-'; ?></td>
-            <td><?php echo $l->guests; ?><?php if ($l->guests_under_6): ?> <small>(<?php echo $l->guests_under_6; ?> &lt;6)</small><?php endif; ?></td>
-            <td><span class="obm-status obm-status-<?php echo $l->status; ?>"><?php echo ucfirst($l->status); ?></span></td>
-            <td><span class="obm-pay obm-pay-<?php echo $l->payment_status; ?>"><?php echo ucfirst($l->payment_status ?: 'none'); ?></span></td>
+            <td><?php echo intval($l->guests); ?><?php if ($l->guests_under_6): ?> <small>(<?php echo intval($l->guests_under_6); ?> &lt;6)</small><?php endif; ?></td>
+            <td><span class="obm-status obm-status-<?php echo esc_attr($l->status); ?>"><?php echo esc_html(ucfirst($l->status)); ?></span></td>
+            <td><span class="obm-pay obm-pay-<?php echo esc_attr($l->payment_status); ?>"><?php echo esc_html(ucfirst($l->payment_status ?: 'none')); ?></span></td>
             <td><?php echo $staff ? esc_html($staff->name) : '-'; ?></td>
+            <td><?php
+                // created_at is stored UTC; render in the site's timezone.
+                echo $l->created_at
+                    ? esc_html(get_date_from_gmt($l->created_at, 'M j, Y'))
+                        . '<br><small>' . esc_html(get_date_from_gmt($l->created_at, 'g:i a')) . '</small>'
+                    : '-';
+            ?></td>
             <td><button class="button obm-expand-btn" data-id="<?php echo $l->id; ?>">Details</button></td>
             </tr>
             <tr class="obm-detail-row" id="obm-detail-<?php echo $l->id; ?>" style="display:none;">
-            <td colspan="8"><div class="obm-detail-panel">
+            <td colspan="9"><div class="obm-detail-panel">
                 <div class="obm-detail-grid">
                 <div class="obm-detail-info">
                     <p><strong>Message:</strong> <?php echo esc_html($l->message); ?></p>

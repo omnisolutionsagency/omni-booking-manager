@@ -3,7 +3,7 @@
  * Plugin Name: Omni Booking Manager
  * Plugin URI: https://omnisolutionsagency.com/omni-booking-manager
  * Description: Lead management with Google Calendar, payments, waivers, email sequences, and mobile PWA.
- * Version: 2.0.0
+ * Version: 2.2.0
  * Author: Omni Solutions Agency LLC
  * Author URI: https://omnisolutionsagency.com
  * License: GPL v2 or later
@@ -13,7 +13,7 @@
  */
 if (!defined('ABSPATH')) exit;
 
-define('OBM_VERSION', '2.0.0');
+define('OBM_VERSION', '2.2.0');
 define('OBM_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('OBM_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('OBM_PLUGIN_FILE', __FILE__);
@@ -46,9 +46,10 @@ class OBM_Plugin {
     }
     public function maybe_upgrade() {
         $db_ver = get_option('obm_db_version', '1.0.0');
-        if (version_compare($db_ver, '2.1.0', '<')) {
+        if (version_compare($db_ver, '2.2.0', '<')) {
             OBM_DB_V2::upgrade();
         }
+        OBM_PWA::maybe_flush_rules();
     }
     public function init() {
         OBM_Role::setup();

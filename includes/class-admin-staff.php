@@ -167,18 +167,13 @@ class OBM_Admin_Staff {
         <tbody>
         <?php foreach ($staff as $s): ?>
         <tr>
-            <form method="post" action="<?php echo admin_url('admin-post.php'); ?>">
-            <input type="hidden" name="action" value="obm_update_staff">
-            <input type="hidden" name="staff_id" value="<?php echo $s->id; ?>">
-            <?php wp_nonce_field('obm_staff_action'); ?>
-            <td><input type="text" name="name" value="<?php echo esc_attr($s->name); ?>"></td>
-            <td><input type="text" name="phone" value="<?php echo esc_attr($s->phone); ?>"></td>
-            <td><input type="email" name="email" value="<?php echo esc_attr($s->email); ?>"></td>
-            <td><label><input type="checkbox" name="active" <?php checked($s->active, 1); ?>> Active</label></td>
-            <td><label><input type="checkbox" name="receive_digest" <?php checked(isset($s->receive_digest) ? $s->receive_digest : 1, 1); ?>> Yes</label></td>
+            <td><input type="text" form="obm-staff-update-<?php echo $s->id; ?>" name="name" value="<?php echo esc_attr($s->name); ?>"></td>
+            <td><input type="text" form="obm-staff-update-<?php echo $s->id; ?>" name="phone" value="<?php echo esc_attr($s->phone); ?>"></td>
+            <td><input type="email" form="obm-staff-update-<?php echo $s->id; ?>" name="email" value="<?php echo esc_attr($s->email); ?>"></td>
+            <td><label><input type="checkbox" form="obm-staff-update-<?php echo $s->id; ?>" name="active" <?php checked($s->active, 1); ?>> Active</label></td>
+            <td><label><input type="checkbox" form="obm-staff-update-<?php echo $s->id; ?>" name="receive_digest" <?php checked(isset($s->receive_digest) ? $s->receive_digest : 1, 1); ?>> Yes</label></td>
             <td style="white-space:nowrap;">
-                <input type="submit" class="button" value="Update">
-            </form>
+                <input type="submit" form="obm-staff-update-<?php echo $s->id; ?>" class="button" value="Update">
                 <form method="post" action="<?php echo admin_url('admin-post.php'); ?>" style="display:inline;margin-left:4px;">
                 <input type="hidden" name="action" value="obm_delete_staff">
                 <input type="hidden" name="staff_id" value="<?php echo $s->id; ?>">
@@ -189,6 +184,13 @@ class OBM_Admin_Staff {
         </tr>
         <?php endforeach; ?>
         </tbody></table>
+        <?php foreach ($staff as $s): ?>
+        <form id="obm-staff-update-<?php echo $s->id; ?>" method="post" action="<?php echo admin_url('admin-post.php'); ?>">
+            <input type="hidden" name="action" value="obm_update_staff">
+            <input type="hidden" name="staff_id" value="<?php echo $s->id; ?>">
+            <?php wp_nonce_field('obm_staff_action'); ?>
+        </form>
+        <?php endforeach; ?>
 
         <hr>
         <?php

@@ -81,11 +81,20 @@ class OBM_Integration_Waivers {
 
     public function handle_sign() {
         $token = sanitize_text_field($_POST['token'] ?? '');
-        $signature = $_POST['signature'] ?? '';
+        $signature = isset($_POST['signature']) ? (string) wp_unslash($_POST['signature']) : '';
         $signed_name = sanitize_text_field($_POST['signed_name'] ?? '');
 
         if (empty($token) || empty($signature) || empty($signed_name)) {
             wp_send_json_error('Missing required fields');
+        }
+
+        // Strict format check — only canvas-produced PNG/JPEG data URLs are accepted
+        if (!preg_match('#^data:image/(png|jpe?g);base64,[A-Za-z0-9+/=\s]+$#', $signature)) {
+            wp_send_json_error('Invalid signature format');
+        }
+        // Cap size to defend against absurd payloads (~5MB base64-encoded)
+        if (strlen($signature) > 5 * 1024 * 1024) {
+            wp_send_json_error('Signature too large');
         }
 
         global $wpdb;
@@ -93,13 +102,26 @@ class OBM_Integration_Waivers {
         $lead = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$p}leads WHERE waiver_token=%s", $token));
         if (!$lead) wp_send_json_error('Invalid token');
 
+        $signed_at = current_time('mysql');
+        $ip = self::client_ip();
+        $waiver_text = get_option('obm_waiver_text', '');
+        $signature_hash = self::compute_signature_hash([
+            'lead_id' => $lead->id,
+            'signature' => $signature,
+            'signed_name' => $signed_name,
+            'signed_at' => $signed_at,
+            'ip' => $ip,
+            'waiver_text' => $waiver_text,
+        ]);
+
         $wpdb->insert($p . 'waivers', [
             'lead_id' => $lead->id,
             'signature_data' => $signature,
             'signed_name' => $signed_name,
-            'signed_at' => current_time('mysql'),
-            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? '',
-            'waiver_text' => get_option('obm_waiver_text', ''),
+            'signed_at' => $signed_at,
+            'ip_address' => $ip,
+            'waiver_text' => $waiver_text,
+            'signature_hash' => $signature_hash,
             'created_at' => current_time('mysql'),
         ]);
 
@@ -112,6 +134,28 @@ class OBM_Integration_Waivers {
         wp_send_json_success(['message' => 'Waiver signed successfully']);
     }
 
+    public static function compute_signature_hash(array $parts) {
+        $material = ($parts['lead_id'] ?? '') . '|'
+            . ($parts['signature'] ?? '') . '|'
+            . ($parts['signed_name'] ?? '') . '|'
+            . ($parts['signed_at'] ?? '') . '|'
+            . ($parts['ip'] ?? '') . '|'
+            . ($parts['waiver_text'] ?? '');
+        $key = defined('NONCE_SALT') ? NONCE_SALT : (defined('AUTH_KEY') ? AUTH_KEY : 'obm-fallback');
+        return hash_hmac('sha256', $material, $key);
+    }
+
+    public static function client_ip() {
+        $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+        // Honor forwarded-for only when behind a known proxy (configured per-site).
+        $trusted = (array) apply_filters('obm_trusted_proxies', []);
+        if ($trusted && in_array($ip, $trusted, true) && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $forwarded = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']);
+            $ip = trim($forwarded[0]);
+        }
+        return preg_match('/^[0-9a-fA-F:.]{3,45}$/', $ip) ? $ip : '';
+    }
+
     public function download_waiver() {
         if (!current_user_can('obm_manage_bookings')) wp_die('Unauthorized');
         $lead_id = intval($_GET['lead_id'] ?? 0);
@@ -120,6 +164,22 @@ class OBM_Integration_Waivers {
 
         $waiver = $this->get_waiver($lead_id);
         if (!$waiver) wp_die('No signed waiver found for this lead');
+
+        // Tamper detection: recompute the HMAC and compare against stored hash
+        $expected_hash = self::compute_signature_hash([
+            'lead_id' => $waiver->lead_id,
+            'signature' => $waiver->signature_data,
+            'signed_name' => $waiver->signed_name,
+            'signed_at' => $waiver->signed_at,
+            'ip' => $waiver->ip_address,
+            'waiver_text' => $waiver->waiver_text,
+        ]);
+        $tamper_warning = '';
+        if (!empty($waiver->signature_hash) && !hash_equals($expected_hash, (string) $waiver->signature_hash)) {
+            $tamper_warning = 'WARNING: This waiver record has been modified after signing. Hash mismatch detected.';
+        } elseif (empty($waiver->signature_hash)) {
+            $tamper_warning = 'Note: Signed before tamper-protection was enabled; integrity cannot be verified.';
+        }
 
         $biz = obm_get('business_name', get_bloginfo('name'));
         $brand = obm_get('brand_color', '#2c5f2d');
@@ -196,7 +256,10 @@ body{font-family:Georgia,"Times New Roman",serif;color:#333;max-width:800px;marg
         <tr><td>IP Address</td><td><?php echo esc_html($waiver->ip_address); ?></td></tr>
         </table>
         <p style="font-weight:700;margin-top:10px;">Signature:</p>
-        <img src="<?php echo $waiver->signature_data; ?>" alt="Signature">
+        <img src="<?php echo esc_attr($waiver->signature_data); ?>" alt="Signature">
+        <?php if ($tamper_warning): ?>
+        <p style="margin-top:12px;padding:8px 12px;background:#fff3cd;border:1px solid #ffeeba;color:#856404;border-radius:4px;font-size:12px;"><?php echo esc_html($tamper_warning); ?></p>
+        <?php endif; ?>
     </div>
 </div>
 

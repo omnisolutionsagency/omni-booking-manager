@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="<?php echo esc_attr($brand_color); ?>">
 <title><?php echo esc_html($biz_name); ?></title>
-<link rel="manifest" href="<?php echo OBM_PLUGIN_URL; ?>app/manifest.php">
+<link rel="manifest" href="<?php echo esc_url(home_url('/booking-app/manifest.json')); ?>">
 <style>
 *{margin:0;padding:0;box-sizing:border-box;}
 :root{--brand:<?php echo esc_attr($brand_color); ?>;--dark:#1a1a2e;--card:#fff;--bg:#f0f2f5;--text:#333;--muted:#888;--yellow:#f0c040;--red:#cc3333;--blue:#4a90d9;}
@@ -42,6 +42,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 .filter-bar{display:flex;gap:6px;padding:12px;overflow-x:auto;-webkit-overflow-scrolling:touch;}
 .filter-btn{padding:6px 14px;border-radius:20px;border:1px solid #ddd;background:#fff;font-size:13px;white-space:nowrap;cursor:pointer;}
 .filter-btn.active{background:var(--brand);color:#fff;border-color:var(--brand);}
+.search-row{display:flex;gap:6px;padding:12px 12px 0;align-items:center;}
+.search-row input{flex:1;padding:10px 12px;border:1px solid #ddd;border-radius:10px;font-size:15px;background:#fff;-webkit-appearance:none;}
+.search-row input:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(0,0,0,.06);}
+.search-row button{width:38px;height:38px;flex:none;border:1px solid #ddd;background:#fff;border-radius:10px;font-size:20px;line-height:1;color:var(--muted);cursor:pointer;}
+.sort-row{display:flex;gap:6px;padding:8px 12px 0;align-items:center;}
+.sort-row label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;}
+.sort-row select{flex:1;padding:8px 10px;border:1px solid #ddd;border-radius:10px;font-size:14px;background:#fff;}
+.sort-row button{padding:8px 12px;border:1px solid #ddd;background:#fff;border-radius:10px;font-size:13px;white-space:nowrap;cursor:pointer;color:var(--text);}
+.result-note{padding:8px 12px 0;font-size:12px;color:var(--muted);}
 .detail-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:200;display:none;}
 .detail-panel{position:fixed;bottom:0;left:0;right:0;background:#fff;z-index:201;border-radius:16px 16px 0 0;max-height:90vh;overflow-y:auto;padding:20px 16px;padding-bottom:calc(20px + env(safe-area-inset-bottom));display:none;animation:slideUp .3s ease;}
 @keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
@@ -80,7 +89,17 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 </div>
 <div id="stats" class="stats"></div>
 <div id="page-leads" class="page active">
+    <div class="search-row">
+        <input type="search" id="lead-search" placeholder="Search name, email or phone&hellip;" autocomplete="off">
+        <button type="button" id="search-clear" title="Clear search" hidden>&times;</button>
+    </div>
+    <div class="sort-row">
+        <label for="lead-sort">Sort</label>
+        <select id="lead-sort"></select>
+        <button type="button" id="sort-dir" title="Toggle sort direction">Newest first</button>
+    </div>
     <div class="filter-bar" id="filters"></div>
+    <div id="result-note" class="result-note"></div>
     <div id="lead-list"></div>
 </div>
 <div id="page-calendar" class="page">
@@ -122,21 +141,135 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 </nav>
 <script>
 const API="<?php echo esc_js($api); ?>";
+const AJAX="<?php echo esc_js(admin_url('admin-ajax.php')); ?>";
 const NONCE="<?php echo esc_js($nonce); ?>";
 const H={"X-WP-Nonce":NONCE,"Content-Type":"application/json"};
 const STAFF_LABEL="<?php echo esc_js($staff_label); ?>";
 const DURATIONS=<?php echo json_encode($duration_opts); ?>;
 let leads=[],staff=[],curFilter="",calMonth="",CFG={};
+// List controls. Sorting and searching are done server-side so the result is
+// the same whether there are 20 leads or 20,000.
+let curSort="date_of_entry",curOrder="DESC",curSearch="",searchTimer=null,leadsTotal=0;
 
 async function api(path,opts={}){
     const r=await fetch(API+path,{headers:H,credentials:"same-origin",...opts});
+    if(!r.ok){
+        let m="HTTP "+r.status;
+        try{const j=await r.json();if(j&&j.message)m=j.message;}catch(_){}
+        throw new Error(m);
+    }
     return r.json();
 }
+// Same as api() but also surfaces the pagination headers, so the list can tell
+// "that's everything" apart from "the server capped the response".
+async function apiWithTotal(path,opts={}){
+    const r=await fetch(API+path,{headers:H,credentials:"same-origin",...opts});
+    if(!r.ok){
+        let m="HTTP "+r.status;
+        try{const j=await r.json();if(j&&j.message)m=j.message;}catch(_){}
+        throw new Error(m);
+    }
+    const total=parseInt(r.headers.get("X-WP-Total")||"0",10);
+    return {rows:await r.json(),total:isNaN(total)?0:total};
+}
+function leadsQuery(){
+    const p=new URLSearchParams();
+    p.set("orderby",curSort);
+    p.set("order",curOrder);
+    p.set("per_page","500");
+    if(curFilter)p.set("status",curFilter);
+    if(curSearch)p.set("search",curSearch);
+    return "leads?"+p.toString();
+}
+// Single path for (re)loading the list. Every mutation calls this so the
+// current sort, filter and search are always preserved.
+async function loadLeads(){
+    const res=await apiWithTotal(leadsQuery());
+    leads=res.rows;leadsTotal=res.total;
+    renderLeads();
+    renderResultNote();
+}
+function renderResultNote(){
+    const el=document.getElementById("result-note");
+    if(!el)return;
+    if(curSearch){
+        el.textContent=leadsTotal+(leadsTotal===1?" match":" matches")+' for "'+curSearch+'"';
+    }else if(leads.length<leadsTotal){
+        el.textContent="Showing "+leads.length+" of "+leadsTotal;
+    }else{
+        el.textContent=leadsTotal+(leadsTotal===1?" lead":" leads");
+    }
+}
+function showInitError(msg){
+    document.getElementById("lead-list").innerHTML=
+        '<div class="loading" style="color:var(--red);padding:24px;">'+
+        '<div style="font-weight:600;margin-bottom:8px;">Unable to load app</div>'+
+        '<div style="font-size:13px;margin-bottom:12px;">'+esc(msg||"Network error")+'</div>'+
+        '<button class="btn btn-secondary" style="width:auto;padding:8px 18px;" onclick="init()">Retry</button>'+
+        '</div>';
+}
 async function init(){
-    [leads,staff,CFG]=await Promise.all([api("leads"),api("staff"),api("config")]);
-    loadStats();renderLeads();populateAddForm();
-    calMonth=new Date().toISOString().slice(0,7);
-    loadCalendar();
+    try{
+        const [leadRes,staffRes,cfgRes]=await Promise.all([apiWithTotal(leadsQuery()),api("staff"),api("config")]);
+        leads=leadRes.rows;leadsTotal=leadRes.total;staff=staffRes;CFG=cfgRes;
+        populateSortOptions();
+        await loadStats();
+        renderLeads();renderResultNote();populateAddForm();
+        wireListControls();
+        calMonth=todayLocal().slice(0,7);
+        loadCalendar();
+    }catch(e){
+        showInitError(e&&e.message?e.message:"Could not reach the server. Please check your connection.");
+    }
+}
+// Local calendar date, not UTC. toISOString() would roll over to tomorrow
+// after ~7pm Eastern and highlight the wrong day.
+function todayLocal(d){
+    d=d||new Date();
+    return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function populateSortOptions(){
+    const sel=document.getElementById("lead-sort");
+    const opts=(CFG.sort_options&&CFG.sort_options.length)?CFG.sort_options:[
+        {key:"date_of_entry",label:"Date Received"},
+        {key:"booking_date",label:"Booking Date"}
+    ];
+    sel.innerHTML=opts.map(o=>`<option value="${esc(o.key)}"${o.key===curSort?" selected":""}>${esc(o.label)}</option>`).join("");
+}
+function sortDirLabel(){
+    if(curSort==="name")return curOrder==="ASC"?"A → Z":"Z → A";
+    return curOrder==="DESC"?"Newest first":"Oldest first";
+}
+function wireListControls(){
+    const search=document.getElementById("lead-search");
+    const clear=document.getElementById("search-clear");
+    const sel=document.getElementById("lead-sort");
+    const dir=document.getElementById("sort-dir");
+    dir.textContent=sortDirLabel();
+
+    search.addEventListener("input",()=>{
+        clear.hidden=!search.value;
+        clearTimeout(searchTimer);
+        // Debounced so typing doesn't fire a request per keystroke.
+        searchTimer=setTimeout(()=>{
+            curSearch=search.value.trim();
+            loadLeads().catch(()=>showInitError("Search failed."));
+        },250);
+    });
+    clear.addEventListener("click",()=>{
+        search.value="";clear.hidden=true;curSearch="";
+        loadLeads().catch(()=>showInitError("Search failed."));
+    });
+    sel.addEventListener("change",()=>{
+        curSort=sel.value;
+        dir.textContent=sortDirLabel();
+        loadLeads().catch(()=>showInitError("Could not re-sort."));
+    });
+    dir.addEventListener("click",()=>{
+        curOrder=curOrder==="DESC"?"ASC":"DESC";
+        dir.textContent=sortDirLabel();
+        loadLeads().catch(()=>showInitError("Could not re-sort."));
+    });
 }
 async function loadStats(){
     const s=await api("stats");
@@ -144,29 +277,38 @@ async function loadStats(){
         `<div class="stat-box ${k}"><span class="num">${s[k]}</span><span class="lbl">${k}</span></div>`
     ).join("");
     const t=s.proposed+s.booked+s.declined+s.completed;
-    const btns=[["",'All ('+t+')"'],["proposed","Proposed"],["booked","Booked"],["declined","Declined"]];
+    const btns=[["","All ("+t+")"],["proposed","Proposed"],["booked","Booked"],["declined","Declined"]];
     document.getElementById("filters").innerHTML=btns.map(b=>
         `<button class="filter-btn ${curFilter===b[0]?"active":""}" onclick="setFilter('${b[0]}')">${b[1]}</button>`
     ).join("");
 }
 function renderLeads(){
-    const fl=curFilter?leads.filter(l=>l.status===curFilter):leads;
+    // Filtering/sorting/searching already applied server-side.
     const el=document.getElementById("lead-list");
-    if(!fl.length){el.innerHTML='<div class="loading">No leads found.</div>';return;}
-    el.innerHTML=fl.map(l=>{
+    if(!leads.length){
+        el.innerHTML='<div class="loading">'+(curSearch?"No leads match that search.":"No leads found.")+'</div>';
+        return;
+    }
+    el.innerHTML=leads.map(l=>{
         const dup=+l.duplicate_flag?'<span class="badge badge-dup">DUP</span>':"";
-        const tm=l.start_time?" at "+l.start_time:"";
+        const tm=l.start_time?" at "+esc(l.start_time):"";
+        const dur=l.service_duration?" &middot; "+esc(l.service_duration):"";
+        const bookedOn=l.requested_date?esc(l.requested_date):'<em style="color:var(--red)">No date set</em>';
         return `<div class="lead-card" onclick="openDetail(${l.id})">
         <div style="display:flex;justify-content:space-between;align-items:start">
         <span class="lead-name">${esc(l.name)}${dup}</span>
-        <span class="badge badge-${l.status}">${l.status}</span></div>
-        <div class="lead-date">${l.requested_date}${tm}</div>
-        <div class="lead-meta">${l.guests} guests | ${l.staff_name||"Unassigned"}</div>
+        <span class="badge badge-${esc(l.status)}">${esc(l.status)}</span></div>
+        <div class="lead-date">${bookedOn}${tm}${dur}</div>
+        <div class="lead-meta">${esc(l.guests)} guests | ${esc(l.staff_name||"Unassigned")}</div>
         </div>`;
     }).join("");
 }
-function esc(s){const d=document.createElement("div");d.textContent=s;return d.innerHTML;}
-function setFilter(f){curFilter=f;loadStats();renderLeads();}
+function esc(s){const d=document.createElement("div");d.textContent=s===null||s===undefined?"":s;return d.innerHTML;}
+function setFilter(f){
+    curFilter=f;
+    loadStats();
+    loadLeads().catch(()=>showInitError("Could not load leads."));
+}
 function showPage(p){
     document.querySelectorAll(".page").forEach(e=>e.classList.remove("active"));
     document.querySelectorAll(".nav button").forEach(e=>e.classList.remove("active"));
@@ -210,7 +352,10 @@ function openDetail(id){
     // Waiver
     if(I.waivers){
         const ws=l.waiver_status||'';
-        if(ws==='signed') intHtml+=`<div class="detail-row" style="display:flex;align-items:center;gap:8px;"><span style="color:green;font-weight:600;">&#10003; Waiver Signed</span><a href="${API.replace('/wp-json/obm/v1/','/wp-admin/admin-ajax.php')}?action=obm_download_waiver&lead_id=${l.id}" target="_blank" class="btn btn-secondary" style="width:auto;padding:6px 14px;margin:0;font-size:13px;">Download PDF</a></div>`;
+        if(ws==='signed'){
+            const waiverUrl=AJAX+"?action=obm_download_waiver&lead_id="+encodeURIComponent(l.id)+"&_wpnonce="+encodeURIComponent(NONCE);
+            intHtml+=`<div class="detail-row" style="display:flex;align-items:center;gap:8px;"><span style="color:green;font-weight:600;">&#10003; Waiver Signed</span><a href="${waiverUrl}" target="_blank" class="btn btn-secondary" style="width:auto;padding:6px 14px;margin:0;font-size:13px;">Download PDF</a></div>`;
+        }
         else intHtml+=`<div class="detail-row"><button class="btn btn-secondary" id="btn-waiver" onclick="sendAction(${l.id},'send-waiver',this)">${ws==='pending'?'Resend Waiver':'Send Waiver'}</button>${ws==='pending'?'<small style="color:#d63638;">Sent — awaiting signature</small>':''}</div>`;
     }
 
@@ -272,12 +417,13 @@ async function doAction(id,action){
     }
     await api("leads/"+id+"/"+action,{method:"POST",body:JSON.stringify(body)});
     closeDetail();
-    leads=await api("leads");loadStats();renderLeads();
+    await loadLeads();loadStats();
 }
 async function updateField(id,field,val){
     const body={};body[field]=val;
     await api("leads/"+id,{method:"PATCH",body:JSON.stringify(body)});
-    leads=await api("leads");
+    await loadLeads();
+    loadStats();renderLeads();
 }
 async function saveNotes(id){
     const n=document.getElementById("d-notes").value;
@@ -288,7 +434,7 @@ async function saveNotes(id){
 async function useBackup(id){
     if(!confirm("Switch to backup date?"))return;
     await api("leads/"+id+"/use-backup",{method:"POST"});
-    leads=await api("leads");renderLeads();loadStats();closeDetail();
+    await loadLeads();loadStats();closeDetail();
 }
 async function loadCalendar(){
     const data=await api("calendar?month="+calMonth);
@@ -301,13 +447,13 @@ async function loadCalendar(){
     (data.blocked||[]).forEach(b=>{
         let d=new Date(b.date_start+"T00:00:00");
         const end=new Date(b.date_end+"T00:00:00");
-        while(d<=end){blocked[d.toISOString().slice(0,10)]=1;d.setDate(d.getDate()+1);}
+        while(d<=end){blocked[todayLocal(d)]=1;d.setDate(d.getDate()+1);}
     });
     const [y,m]=calMonth.split("-").map(Number);
     const first=new Date(y,m-1,1);
     const days=new Date(y,m,0).getDate();
     const dow=first.getDay();
-    const today=new Date().toISOString().slice(0,10);
+    const today=todayLocal();
     const months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
     let html=`<div class="cal-nav"><button onclick="calNav(-1)">&laquo;</button><h3>${months[m-1]} ${y}</h3><button onclick="calNav(1)">&raquo;</button></div>`;
     html+=`<div class="cal-grid">`;
@@ -329,14 +475,14 @@ async function loadCalendar(){
 function calNav(dir){
     const [y,m]=calMonth.split("-").map(Number);
     const nd=new Date(y,m-1+dir,1);
-    calMonth=nd.toISOString().slice(0,7);loadCalendar();
+    calMonth=todayLocal(nd).slice(0,7);loadCalendar();
 }
 async function sendAction(id,action,btn){
     const orig=btn.textContent;
     btn.disabled=true;btn.textContent="Sending...";
     try{
         const r=await api("leads/"+id+"/"+action,{method:"POST"});
-        if(r.sent){btn.textContent="Sent!";btn.style.color="green";leads=await api("leads");}
+        if(r.sent){btn.textContent="Sent!";btn.style.color="green";await loadLeads();}
         else{alert("Failed: "+(r.message||"Unknown error"));btn.disabled=false;btn.textContent=orig;}
     }catch(e){alert("Error sending.");btn.disabled=false;btn.textContent=orig;}
 }
@@ -347,7 +493,7 @@ async function sendInvoice(id){
     if(!confirm("Send "+type+" invoice for $"+amount+"?"))return;
     try{
         const r=await api("leads/"+id+"/send-invoice",{method:"POST",body:JSON.stringify({type:type,amount:amount})});
-        if(r.sent){alert("Invoice sent!");leads=await api("leads");openDetail(id);}
+        if(r.sent){alert("Invoice sent!");await loadLeads();openDetail(id);}
         else alert("Failed: "+(r.message||"Check Stripe settings"));
     }catch(e){alert("Error creating invoice.");}
 }
@@ -410,7 +556,7 @@ async function submitNewBooking(){
             document.getElementById("add-duration").value="";
             document.getElementById("add-staff").value="0";
             // Refresh and go to leads
-            leads=await api("leads");loadStats();renderLeads();
+            await loadLeads();loadStats();
             showPage("leads");
             alert("Booking added!");
         }else{
@@ -419,7 +565,7 @@ async function submitNewBooking(){
     }catch(e){alert("Error creating booking.");}
     btn.disabled=false;btn.textContent="Add Booking";
 }
-if("serviceWorker" in navigator){navigator.serviceWorker.register("<?php echo OBM_PLUGIN_URL; ?>app/sw.js");}
+if("serviceWorker" in navigator){navigator.serviceWorker.register("<?php echo esc_js(home_url('/booking-app/sw.js')); ?>",{scope:"/booking-app/"}).catch(function(){});}
 init();
 </script>
 </body></html>
