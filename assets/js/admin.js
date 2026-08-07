@@ -19,8 +19,19 @@ $(".obm-action-btn").on("click",function(){
     btn.prop("disabled",true).text("Processing...");
     $.post(obm.ajax_url,data,function(r){
         if(r.success){location.reload();}
-        else{alert("Error: "+(r.data||"Unknown"));btn.prop("disabled",false);}
-    }).fail(function(){alert("Request failed.");btn.prop("disabled",false);});
+        else{alert(r.data||"Unknown error.");btn.prop("disabled",false);}
+    }).fail(function(xhr){
+        // Validation failures return 4xx with the reason in the body. Without
+        // reading it the user only ever saw a bare "Request failed."
+        var msg="Request failed.";
+        try{
+            var j=JSON.parse(xhr.responseText);
+            if(j&&j.data)msg=(typeof j.data==="string")?j.data:(j.data.message||msg);
+        }catch(e){
+            if(xhr.status===403)msg="Your session expired. Reload the page and try again.";
+        }
+        alert(msg);btn.prop("disabled",false);
+    });
 });
 $(".obm-save-notes").on("click",function(){
     var btn=$(this),id=btn.data("id");
