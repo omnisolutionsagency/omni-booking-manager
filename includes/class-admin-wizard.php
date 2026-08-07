@@ -91,6 +91,8 @@ class OBM_Admin_Wizard {
             'backup_date' => ['backup_date', 'alt_date', 'alternate_date', 'backup', 'second_date'],
             'guests' => ['guests', 'party_size', 'number_of_guests', 'group_size', 'attendees'],
             'guests_under_6' => ['guests_under_6', 'kids', 'children', 'under_6', 'minors'],
+            'start_time' => ['start_time', 'time', 'requested_time', 'preferred_time', 'departure_time', 'pickup_time'],
+            'duration' => ['duration', 'service_duration', 'length', 'trip_length', 'hours'],
             'message' => ['message', 'notes', 'comments', 'additional_info', 'details'],
         ];
 
@@ -104,16 +106,25 @@ class OBM_Admin_Wizard {
             }
         }
 
-        // Try to guess unmapped fields by their sample values
+        // Try to guess unmapped fields by their sample values.
+        // Elementor names fields "field_ab12cd3", so the alias pass above can't
+        // match them — the shape of the value is the only signal we have.
         foreach ($field_keys as $key) {
             if (in_array($key, $mapping)) continue;
-            $val = $fields[$key];
+            $val = trim((string) $fields[$key]);
+            if ($val === '') continue;
             if (!isset($mapping['email']) && filter_var($val, FILTER_VALIDATE_EMAIL)) {
                 $mapping['email'] = $key;
             } elseif (!isset($mapping['phone']) && preg_match('/^\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}$/', $val)) {
                 $mapping['phone'] = $key;
             } elseif (!isset($mapping['date']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $val)) {
                 $mapping['date'] = $key;
+            } elseif (!isset($mapping['backup_date']) && isset($mapping['date'])
+                      && preg_match('/^\d{4}-\d{2}-\d{2}$/', $val)) {
+                // Second date-shaped field is the backup date.
+                $mapping['backup_date'] = $key;
+            } elseif (!isset($mapping['start_time']) && preg_match('/^([01]?\d|2[0-3]):[0-5]\d(\s*[APap]\.?[Mm]\.?)?$/', $val)) {
+                $mapping['start_time'] = $key;
             }
         }
 
@@ -161,7 +172,7 @@ class OBM_Admin_Wizard {
                 $settings['elementor_post_id'] = intval($_POST['form_post_id']);
             }
             $mapping = isset($settings['field_mapping']) && is_array($settings['field_mapping']) ? $settings['field_mapping'] : [];
-            $map_fields = ['name', 'email', 'phone', 'date', 'backup_date', 'guests', 'guests_under_6', 'message'];
+            $map_fields = ['name', 'email', 'phone', 'date', 'backup_date', 'start_time', 'duration', 'guests', 'guests_under_6', 'message'];
             foreach ($map_fields as $f) {
                 if (!isset($_POST["map_{$f}"])) continue;
                 $v = sanitize_text_field($_POST["map_{$f}"]);
@@ -284,6 +295,8 @@ class OBM_Admin_Wizard {
                     'phone' => 'Phone',
                     'date' => 'Requested Date',
                     'backup_date' => 'Backup Date',
+                    'start_time' => 'Requested Start Time',
+                    'duration' => 'Duration',
                     'guests' => 'Number of Guests',
                     'guests_under_6' => 'Guests Under 6',
                     'message' => 'Message',

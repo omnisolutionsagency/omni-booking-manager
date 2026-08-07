@@ -117,11 +117,147 @@ class OBM_DB_V2 {
             update_option('obm_templates_seeded', 1);
         }
 
+        // ---- 2.2.0 data repair ----
+        self::migrate_2_2_0();
+
         if (empty($errors)) {
             update_option('obm_db_version', '2.2.0');
         } else {
             error_log('OBM: V2 upgrade encountered errors: ' . implode('; ', $errors));
         }
+    }
+
+    /**
+     * 2.2.0 data repair. Idempotent — only ever fills blanks.
+     *
+     *  1. '0000-00-00' booking dates become NULL. They were produced by the old
+     *     form handler passing unparseable input straight into a DATE column,
+     *     and they sort ahead of every real booking.
+     *  2. Leads created from an Elementor submission that carried a start time
+     *     or duration get those values backfilled, and the detected field IDs
+     *     are written into field_mapping so future submissions map themselves
+     *     without anyone re-running the setup wizard.
+     */
+    public static function migrate_2_2_0() {
+        global $wpdb;
+        $p = OBM_DB::get_prefix();
+
+        // --- 1. Zero dates -> NULL ---
+        foreach (['requested_date', 'backup_date'] as $col) {
+            // Comparing to '0000-00-00' errors under NO_ZERO_DATE, so match the
+            // string form instead — works on both strict and legacy servers.
+            $wpdb->query("UPDATE {$p}leads SET `$col` = NULL WHERE CAST(`$col` AS CHAR) = '0000-00-00'");
+        }
+
+        // --- 2. Backfill start_time / service_duration from Elementor ---
+        $subs = $wpdb->prefix . 'e_submissions';
+        $vals = $wpdb->prefix . 'e_submissions_values';
+        if ($wpdb->get_var("SHOW TABLES LIKE '$subs'") !== $subs) return;
+
+        $settings = get_option('obm_settings', []);
+        $mapping  = isset($settings['field_mapping']) && is_array($settings['field_mapping'])
+            ? $settings['field_mapping'] : [];
+        $form_id  = isset($settings['elementor_form_id']) ? $settings['elementor_form_id'] : '';
+
+        $time_key = isset($mapping['start_time']) ? $mapping['start_time'] : '';
+        $dur_key  = isset($mapping['duration'])   ? $mapping['duration']   : '';
+
+        // Nothing mapped yet: infer from the newest submission, considering only
+        // keys not already claimed by another field. Guests and duration are both
+        // bare numbers, so excluding mapped keys is what makes this unambiguous.
+        if ($time_key === '' || $dur_key === '') {
+            $latest = $form_id
+                ? $wpdb->get_var($wpdb->prepare("SELECT id FROM $subs WHERE element_id=%s ORDER BY id DESC LIMIT 1", $form_id))
+                : $wpdb->get_var("SELECT id FROM $subs ORDER BY id DESC LIMIT 1");
+            if ($latest) {
+                $claimed = array_map('strval', array_values($mapping));
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT `key`, value FROM $vals WHERE submission_id=%d", $latest));
+                foreach ($rows as $r) {
+                    if (in_array((string) $r->key, $claimed, true)) continue;
+                    $v = trim((string) $r->value);
+                    if ($v === '') continue;
+                    if ($time_key === '' && preg_match('/^([01]?\d|2[0-3]):[0-5]\d$/', $v)) {
+                        $time_key = $r->key;
+                        continue;
+                    }
+                    if ($dur_key === '' && preg_match('/^\d+(\.\d+)?$/', $v) && (float) $v <= 24) {
+                        $dur_key = $r->key;
+                    }
+                }
+                // Persist so the live form maps itself from here on.
+                $changed = false;
+                if ($time_key !== '' && empty($mapping['start_time'])) { $mapping['start_time'] = $time_key; $changed = true; }
+                if ($dur_key !== ''  && empty($mapping['duration']))   { $mapping['duration']   = $dur_key;  $changed = true; }
+                if ($changed) {
+                    $settings['field_mapping'] = $mapping;
+                    update_option('obm_settings', $settings);
+                    error_log('OBM 2.2.0: auto-mapped form fields — start_time=' . $time_key . ' duration=' . $dur_key);
+                }
+            }
+        }
+        if ($time_key === '' && $dur_key === '') return;
+
+        // Only leads that are still missing the value, matched to the single
+        // submission raised within 5 minutes of the lead being created.
+        $targets = $wpdb->get_results(
+            "SELECT id, created_at FROM {$p}leads
+             WHERE (start_time IS NULL OR start_time = '')
+                OR (service_duration IS NULL OR service_duration = '')"
+        );
+        $filled = 0;
+        foreach ($targets as $lead) {
+            $matches = $wpdb->get_col($wpdb->prepare(
+                "SELECT id FROM $subs WHERE ABS(TIMESTAMPDIFF(SECOND, created_at, %s)) <= 300",
+                $lead->created_at
+            ));
+            if (count($matches) !== 1) continue;   // ambiguous — leave it alone
+            $sid = (int) $matches[0];
+
+            $data = [];
+            if ($time_key !== '') {
+                $t = $wpdb->get_var($wpdb->prepare(
+                    "SELECT value FROM $vals WHERE submission_id=%d AND `key`=%s LIMIT 1", $sid, $time_key));
+                $t = OBM_DB::normalize_start_time(trim((string) $t));
+                if ($t !== '' && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t)) $data['start_time'] = $t;
+            }
+            if ($dur_key !== '') {
+                $d = $wpdb->get_var($wpdb->prepare(
+                    "SELECT value FROM $vals WHERE submission_id=%d AND `key`=%s LIMIT 1", $sid, $dur_key));
+                $d = self::duration_label(trim((string) $d));
+                if ($d !== '') $data['service_duration'] = $d;
+            }
+            if (!$data) continue;
+
+            // Never overwrite a value someone has already set by hand.
+            $cur = $wpdb->get_row($wpdb->prepare(
+                "SELECT start_time, service_duration FROM {$p}leads WHERE id=%d", $lead->id));
+            if (isset($data['start_time']) && !empty($cur->start_time)) unset($data['start_time']);
+            if (isset($data['service_duration']) && !empty($cur->service_duration)) unset($data['service_duration']);
+            if (!$data) continue;
+
+            $wpdb->update($p . 'leads', $data, ['id' => (int) $lead->id]);
+            $filled++;
+        }
+        if ($filled) error_log("OBM 2.2.0: backfilled time/duration on {$filled} lead(s)");
+    }
+
+    /** Map a raw duration value onto the configured duration_options label. */
+    private static function duration_label($s) {
+        if ($s === '' || $s === '0') return '';
+        $options = array_filter(array_map('trim', explode(',', (string) obm_get('duration_options', ''))));
+        foreach ($options as $opt) {
+            if (strcasecmp($opt, $s) === 0) return $opt;
+        }
+        if (preg_match('/^(\d+(?:\.\d+)?)/', $s, $m)) {
+            $num = (float) $m[1];
+            foreach ($options as $opt) {
+                if (preg_match('/^(\d+(?:\.\d+)?)/', $opt, $om) && (float) $om[1] === $num) return $opt;
+            }
+            $pretty = rtrim(rtrim(number_format($num, 2, '.', ''), '0'), '.');
+            return $pretty . ($num === 1.0 ? ' Hour' : ' Hours');
+        }
+        return $s;
     }
 
     private static function add_column_if_missing($table, $col, $type, $after, &$errors) {

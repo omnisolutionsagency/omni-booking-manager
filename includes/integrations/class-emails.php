@@ -190,7 +190,10 @@ class OBM_Integration_Emails {
     public function process_scheduled() {
         global $wpdb;
         $p = OBM_DB::get_prefix();
-        $today = date('Y-m-d');
+        // Site-local, not UTC: email_log.sent_at is written with
+        // current_time('mysql'), so the DATE(sent_at)=%s dedupe below must
+        // compare against the same clock or it can double-send near midnight.
+        $today = current_time('Y-m-d');
 
         if ($this->is_auto_enabled('reminders')) {
             $templates = $wpdb->get_results(
@@ -198,9 +201,11 @@ class OBM_Integration_Emails {
             );
 
             foreach ($templates as $t) {
-                // Bug C: Skip templates with delay_days <= 0 so a lead booked
-                // today doesn't immediately receive a "reminder".
-                if (intval($t->delay_days) <= 0) continue;
+                // delay_days is NEGATIVE for reminders — it means "N days BEFORE
+                // the booking" (the seeds are -7 and -1, and abs() below relies
+                // on that). Only 0 is meaningless here; a `<= 0` guard would
+                // skip every reminder template that ships with the plugin.
+                if (intval($t->delay_days) === 0) continue;
                 $target_date = date('Y-m-d', strtotime($today . ' ' . abs($t->delay_days) . ' days'));
                 $leads = $wpdb->get_results($wpdb->prepare(
                     "SELECT * FROM {$p}leads WHERE requested_date=%s AND status='booked'", $target_date
@@ -222,10 +227,11 @@ class OBM_Integration_Emails {
                 "SELECT * FROM {$p}email_templates WHERE slug='deposit_reminder' AND active=1"
             );
             if ($dep_template) {
-                // Bug C: Guard against delay_days=0 firing the deposit reminder
-                // instantly upon booking.
+                // Here delay_days is POSITIVE — "N days after the lead was
+                // created" — so <= 0 correctly means "not configured", unlike
+                // the reminder templates above which count backwards.
                 if (intval($dep_template->delay_days) <= 0) return;
-                $cutoff = date('Y-m-d H:i:s', strtotime("-{$dep_template->delay_days} days"));
+                $cutoff = gmdate('Y-m-d H:i:s', strtotime("-" . intval($dep_template->delay_days) . " days"));
                 $leads = $wpdb->get_results($wpdb->prepare(
                     "SELECT * FROM {$p}leads WHERE status='booked' AND payment_status='none' AND created_at <= %s", $cutoff
                 ));

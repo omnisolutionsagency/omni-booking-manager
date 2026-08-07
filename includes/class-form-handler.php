@@ -37,6 +37,8 @@ class OBM_Form_Handler {
         $phone = sanitize_text_field($lookup($field_map['phone'] ?? 'phone'));
         $requested_date = sanitize_text_field($lookup($field_map['date'] ?? 'date'));
         $backup_date = sanitize_text_field($lookup($field_map['backup_date'] ?? 'backup_date'));
+        $start_time = self::normalize_time(sanitize_text_field($lookup($field_map['start_time'] ?? 'start_time')));
+        $duration = self::normalize_duration(sanitize_text_field($lookup($field_map['duration'] ?? 'duration')));
 
         // Hard requirements: name + (email OR phone)
         if (empty($name)) return;
@@ -56,6 +58,8 @@ class OBM_Form_Handler {
             'phone' => $phone,
             'requested_date' => $requested_date,
             'backup_date' => $backup_date,
+            'start_time' => $start_time,
+            'service_duration' => $duration,
             'guests' => intval($lookup($field_map['guests'] ?? 'guests')),
             'guests_under_6' => intval($lookup($field_map['guests_under_6'] ?? 'guests_under_6')),
             'message' => sanitize_textarea_field($lookup($field_map['message'] ?? 'message')),
@@ -92,14 +96,82 @@ class OBM_Form_Handler {
         wp_mail($admin_email, $subj, $body);
     }
 
-    /** Accept YYYY-MM-DD, MM/DD/YYYY, or M/D/YYYY; return YYYY-MM-DD or ''. */
+    /**
+     * Accept YYYY-MM-DD, MM/DD/YYYY, or M/D/YYYY; return YYYY-MM-DD or null.
+     *
+     * Returns null (not '') so an unparseable date lands as SQL NULL. An empty
+     * string coerces to '0000-00-00' in a DATE column on non-strict MySQL,
+     * which then sorts ahead of every real booking and is indistinguishable
+     * from a genuine date downstream.
+     */
     private static function normalize_date($s) {
         $s = trim((string) $s);
-        if ($s === '') return '';
-        foreach (['Y-m-d', 'm/d/Y', 'n/j/Y'] as $fmt) {
+        if ($s === '') return null;
+        foreach (['Y-m-d', 'm/d/Y', 'n/j/Y', 'd/m/Y', 'M j, Y', 'F j, Y'] as $fmt) {
             $d = DateTime::createFromFormat($fmt, $s);
-            if ($d) return $d->format('Y-m-d');
+            if ($d && $d->format($fmt) === $s) return $d->format('Y-m-d');
+        }
+        // Last resort: let PHP try, but only accept a sane year.
+        $ts = strtotime($s);
+        if ($ts !== false) {
+            $y = (int) date('Y', $ts);
+            if ($y >= 2000 && $y <= 2100) return date('Y-m-d', $ts);
+        }
+        return null;
+    }
+
+    /**
+     * Accept "10:00", "9:5", "1:30 PM", "13:00"; return 24-hour HH:MM or ''.
+     * OBM_DB::normalize_start_time() zero-pads on insert; this handles meridiem.
+     */
+    private static function normalize_time($s) {
+        $s = trim((string) $s);
+        if ($s === '') return '';
+        if (preg_match('/^(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]\.?$/', $s, $m)) {
+            $h = (int) $m[1] % 12;
+            if (strtolower($m[3]) === 'p') $h += 12;
+            return sprintf('%02d:%s', $h, $m[2]);
+        }
+        if (preg_match('/^(\d{1,2}):(\d{2})$/', $s, $m)) {
+            $h = (int) $m[1];
+            if ($h < 0 || $h > 23 || (int) $m[2] > 59) return '';
+            return sprintf('%02d:%s', $h, $m[2]);
         }
         return '';
+    }
+
+    /**
+     * Reconcile whatever the form sends with the configured duration_options.
+     *
+     * The Elementor field may send a bare number ("4", "1.5") or the full label
+     * ("4 Hours"). Accepting both means the form and the plugin can be edited
+     * independently without silently dropping the value.
+     */
+    private static function normalize_duration($s) {
+        $s = trim((string) $s);
+        if ($s === '' || $s === '0') return '';
+
+        $options = array_filter(array_map('trim', explode(',', (string) obm_get('duration_options', ''))));
+
+        // Already an exact configured option (case-insensitive).
+        foreach ($options as $opt) {
+            if (strcasecmp($opt, $s) === 0) return $opt;
+        }
+
+        // Numeric (or numeric-leading) input: match the option with the same value.
+        if (preg_match('/^(\d+(?:\.\d+)?)/', $s, $m)) {
+            $num = (float) $m[1];
+            foreach ($options as $opt) {
+                if (preg_match('/^(\d+(?:\.\d+)?)/', $opt, $om) && (float) $om[1] === $num) {
+                    return $opt;
+                }
+            }
+            // No configured match — synthesise a sensible label.
+            $pretty = rtrim(rtrim(number_format($num, 2, '.', ''), '0'), '.');
+            return $pretty . ($num === 1.0 ? ' Hour' : ' Hours');
+        }
+
+        // Non-numeric free text ("Half Day"): keep as given.
+        return $s;
     }
 }
