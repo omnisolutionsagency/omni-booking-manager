@@ -52,12 +52,20 @@ class OBM_Ajax_Handler {
                 $staff_id = (int) ($_POST['staff_id'] ?? $lead->staff_id);
                 $service_duration = (string) ($_POST['duration'] ?? $lead->service_duration);
                 $payment_status = $_POST['payment'] ?? null;
-                if (!self::valid_time($start_time)) wp_send_json_error('start_time (HH:MM) is required', 400);
-                if ($service_duration === '') wp_send_json_error('duration is required', 400);
-                if ($staff_id === 0 || !OBM_DB::get_staff_member($staff_id)) wp_send_json_error('Valid staff_id required', 400);
-                if (OBM_DB::is_date_blocked($lead->requested_date)) wp_send_json_error('Requested date is blocked', 409);
-                if (!OBM_REST_API::slot_is_available($lead->requested_date, $start_time, $staff_id, $id)) {
-                    wp_send_json_error('Another booking holds this date/time/staff slot', 409);
+                if (!self::valid_time($start_time)) wp_send_json_error('A start time (HH:MM) is required to book.', 400);
+                if ($service_duration === '') wp_send_json_error('A duration is required to book.', 400);
+                // Staff assignment is OPTIONAL. Many sites never populate the
+                // staff table at all, and requiring it here made every booking
+                // impossible for them. Reject only an unknown non-zero id.
+                if ($staff_id !== 0 && !OBM_DB::get_staff_member($staff_id)) {
+                    wp_send_json_error('That staff member no longer exists.', 400);
+                }
+                if (OBM_DB::is_date_blocked($lead->requested_date)) wp_send_json_error('That date is blocked.', 409);
+                // Double-booking protection only applies to a real assigned
+                // resource. "Unassigned" is not a resource, so treating it as one
+                // would block legitimate concurrent bookings.
+                if ($staff_id > 0 && !OBM_REST_API::slot_is_available($lead->requested_date, $start_time, $staff_id, $id)) {
+                    wp_send_json_error('That staff member is already booked for this date and time.', 409);
                 }
                 $data = [
                     'status' => 'booked',

@@ -273,14 +273,17 @@ class OBM_REST_API {
         if ($service_duration === '') {
             return new WP_Error('missing_duration', 'service_duration is required to book', ['status' => 400]);
         }
-        if (!self::valid_staff_id($staff_id) || $staff_id === 0) {
-            return new WP_Error('bad_staff', 'A valid staff_id is required to book', ['status' => 400]);
+        // Staff assignment is OPTIONAL — a site may never populate the staff
+        // table. Reject only an unknown non-zero id.
+        if (!self::valid_staff_id($staff_id)) {
+            return new WP_Error('bad_staff', 'That staff member no longer exists.', ['status' => 400]);
         }
         if (OBM_DB::is_date_blocked($requested_date)) {
-            return new WP_Error('date_blocked', 'Requested date is blocked', ['status' => 409]);
+            return new WP_Error('date_blocked', 'That date is blocked.', ['status' => 409]);
         }
-        if (!self::slot_is_available($requested_date, $start_time, $staff_id, $id)) {
-            return new WP_Error('slot_taken', 'Another booking already holds this date/time/staff slot', ['status' => 409]);
+        // Only a real assigned resource can be double-booked; "unassigned" is not one.
+        if ($staff_id > 0 && !self::slot_is_available($requested_date, $start_time, $staff_id, $id)) {
+            return new WP_Error('slot_taken', 'That staff member is already booked for this date and time.', ['status' => 409]);
         }
 
         $data = [
