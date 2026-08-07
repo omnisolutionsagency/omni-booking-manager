@@ -22,6 +22,7 @@ class OBM_Integration_Stripe {
         $url = 'https://api.stripe.com/v1/' . $endpoint;
         $args = [
             'method' => $method,
+            'timeout' => 15,
             'headers' => [
                 'Authorization' => 'Bearer ' . $this->get_secret_key(),
                 'Content-Type' => 'application/x-www-form-urlencoded',
@@ -31,7 +32,15 @@ class OBM_Integration_Stripe {
             $args['body'] = $body;
         }
         $response = wp_remote_request($url, $args);
-        if (is_wp_error($response)) return false;
+        if (is_wp_error($response)) {
+            error_log('OBM_Stripe: ' . $method . ' ' . $endpoint . ' wp_error: ' . $response->get_error_message());
+            return false;
+        }
+        $code = (int) wp_remote_retrieve_response_code($response);
+        if ($code < 200 || $code >= 300) {
+            error_log('OBM_Stripe: ' . $method . ' ' . $endpoint . ' HTTP ' . $code);
+            return false;
+        }
         return json_decode(wp_remote_retrieve_body($response), true);
     }
 
@@ -55,7 +64,7 @@ class OBM_Integration_Stripe {
 
         $desc = "{$biz} - " . ucfirst($type) . " for {$lead->name} on {$lead->requested_date}";
         $line_items["line_items[{$item_idx}][price_data][currency]"] = 'usd';
-        $line_items["line_items[{$item_idx}][price_data][unit_amount]"] = intval($amount * 100);
+        $line_items["line_items[{$item_idx}][price_data][unit_amount]"] = intval(round($amount * 100));
         $line_items["line_items[{$item_idx}][price_data][product_data][name]"] = $desc;
         $line_items["line_items[{$item_idx}][quantity]"] = 1;
 
@@ -143,48 +152,119 @@ class OBM_Integration_Stripe {
         $sig = $request->get_header('stripe-signature');
         $secret = $this->get_webhook_secret();
 
-        if ($secret && $sig) {
-            $elements = explode(',', $sig);
-            $timestamp = '';
-            $signatures = [];
-            foreach ($elements as $el) {
-                list($key, $val) = explode('=', $el, 2);
-                if (trim($key) === 't') $timestamp = $val;
-                if (trim($key) === 'v1') $signatures[] = $val;
-            }
-            $signed_payload = $timestamp . '.' . $payload;
-            $expected = hash_hmac('sha256', $signed_payload, $secret);
-            if (!in_array($expected, $signatures)) {
-                return new WP_Error('invalid_sig', 'Invalid signature', ['status' => 400]);
-            }
+        // Webhook secret is mandatory — refuse if unconfigured
+        if (empty($secret)) {
+            return new WP_Error('webhook_unconfigured', 'Webhook secret not configured', ['status' => 503]);
+        }
+        if (empty($sig)) {
+            return new WP_Error('missing_sig', 'Missing Stripe-Signature header', ['status' => 400]);
+        }
+
+        $elements = explode(',', $sig);
+        $timestamp = '';
+        $signatures = [];
+        foreach ($elements as $el) {
+            if (strpos($el, '=') === false) continue;
+            list($key, $val) = explode('=', $el, 2);
+            $key = trim($key);
+            if ($key === 't') $timestamp = $val;
+            if ($key === 'v1') $signatures[] = $val;
+        }
+
+        // Reject events with no timestamp or older than 5 minutes (replay protection)
+        if (!$timestamp || abs(time() - (int) $timestamp) > 300) {
+            return new WP_Error('stale_event', 'Event timestamp out of tolerance', ['status' => 400]);
+        }
+
+        $signed_payload = $timestamp . '.' . $payload;
+        $expected = hash_hmac('sha256', $signed_payload, $secret);
+        $match = false;
+        foreach ($signatures as $candidate) {
+            if (hash_equals($expected, $candidate)) { $match = true; break; }
+        }
+        if (!$match) {
+            return new WP_Error('invalid_sig', 'Invalid signature', ['status' => 400]);
         }
 
         $event = json_decode($payload, true);
-        if (!$event) return new WP_Error('bad_json', 'Bad JSON', ['status' => 400]);
-
-        if ($event['type'] === 'checkout.session.completed') {
-            $session = $event['data']['object'];
-            $lead_id = $session['metadata']['lead_id'] ?? 0;
-            $type = $session['metadata']['type'] ?? 'deposit';
-
-            if ($lead_id) {
-                global $wpdb;
-                $p = OBM_DB::get_prefix();
-                $wpdb->update($p . 'payments', ['status' => 'paid'], ['stripe_id' => $session['id']]);
-
-                if ($type === 'full' || $type === 'balance') {
-                    $new_status = 'full';
-                } else {
-                    $new_status = 'deposit';
-                }
-                OBM_DB::update_lead($lead_id, [
-                    'payment_status' => $new_status,
-                    'stripe_payment_intent' => $session['payment_intent'] ?? '',
-                ]);
-            }
+        if (!$event || empty($event['id']) || empty($event['type'])) {
+            return new WP_Error('bad_json', 'Bad JSON', ['status' => 400]);
         }
 
+        // Idempotency: short-circuit if this event was already processed
+        $idempotency_key = 'obm_stripe_evt_' . md5($event['id']);
+        if (get_transient($idempotency_key)) {
+            return rest_ensure_response(['received' => true, 'duplicate' => true]);
+        }
+        // Record before processing so a crash mid-handler doesn't double-fire
+        set_transient($idempotency_key, 1, 7 * DAY_IN_SECONDS);
+
+        $this->dispatch_event($event);
+
         return rest_ensure_response(['received' => true]);
+    }
+
+    private function dispatch_event($event) {
+        global $wpdb;
+        $p = OBM_DB::get_prefix();
+        $obj = $event['data']['object'] ?? [];
+
+        switch ($event['type']) {
+            case 'checkout.session.completed':
+                $lead_id = (int) ($obj['metadata']['lead_id'] ?? 0);
+                $type = $obj['metadata']['type'] ?? 'deposit';
+                if (!$lead_id) return;
+                // Only mark paid if currently pending (don't overwrite later refunded state)
+                $wpdb->query($wpdb->prepare(
+                    "UPDATE {$p}payments SET status='paid' WHERE stripe_id=%s AND status='pending'",
+                    $obj['id']
+                ));
+                $new_status = ($type === 'full' || $type === 'balance') ? 'full' : 'deposit';
+                OBM_DB::update_lead($lead_id, [
+                    'payment_status' => $new_status,
+                    'stripe_payment_intent' => $obj['payment_intent'] ?? '',
+                ]);
+                return;
+
+            case 'checkout.session.expired':
+            case 'checkout.session.async_payment_failed':
+                if (!empty($obj['id'])) {
+                    $wpdb->query($wpdb->prepare(
+                        "UPDATE {$p}payments SET status='failed' WHERE stripe_id=%s AND status='pending'",
+                        $obj['id']
+                    ));
+                }
+                return;
+
+            case 'charge.refunded':
+            case 'charge.dispute.created':
+                // Locate the payment via payment_intent
+                $pi = $obj['payment_intent'] ?? '';
+                if (!$pi) return;
+                $lead_id = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT l.id FROM {$p}leads l WHERE l.stripe_payment_intent=%s LIMIT 1",
+                    $pi
+                ));
+                if (!$lead_id) return;
+                $wpdb->query($wpdb->prepare(
+                    "UPDATE {$p}payments SET status='refunded', refunded=1 WHERE lead_id=%d AND status='paid'",
+                    $lead_id
+                ));
+                OBM_DB::update_lead($lead_id, ['payment_status' => 'refunded']);
+                return;
+
+            case 'payment_intent.payment_failed':
+                $pi = $obj['id'] ?? '';
+                if (!$pi) return;
+                $lead_id = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT l.id FROM {$p}leads l WHERE l.stripe_payment_intent=%s LIMIT 1",
+                    $pi
+                ));
+                if ($lead_id) {
+                    OBM_DB::update_lead($lead_id, ['payment_status' => 'failed']);
+                }
+                return;
+        }
     }
 
     public function ajax_send_invoice() {
@@ -250,10 +330,12 @@ class OBM_Integration_Stripe {
 
     public function save_settings() {
         check_admin_referer('obm_stripe_settings_action');
-        update_option('obm_stripe_secret_key', sanitize_text_field($_POST['secret_key']));
-        update_option('obm_stripe_publishable_key', sanitize_text_field($_POST['publishable_key']));
-        update_option('obm_stripe_webhook_secret', sanitize_text_field($_POST['webhook_secret']));
-        update_option('obm_stripe_deposit_amount', floatval($_POST['deposit_amount']));
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+        // Secret credentials are stored with autoload=false so they aren't loaded on every page
+        update_option('obm_stripe_secret_key', sanitize_text_field($_POST['secret_key'] ?? ''), false);
+        update_option('obm_stripe_publishable_key', sanitize_text_field($_POST['publishable_key'] ?? ''), false);
+        update_option('obm_stripe_webhook_secret', sanitize_text_field($_POST['webhook_secret'] ?? ''), false);
+        update_option('obm_stripe_deposit_amount', floatval($_POST['deposit_amount'] ?? 0));
         wp_redirect(admin_url('admin.php?page=obm-settings&tab=payments&msg=saved'));
         exit;
     }

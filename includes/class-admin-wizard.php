@@ -129,6 +129,7 @@ class OBM_Admin_Wizard {
 
     public function handle_save() {
         check_admin_referer('obm_wizard_action');
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
 
         $step = intval($_POST['wizard_step'] ?? 1);
 
@@ -136,7 +137,8 @@ class OBM_Admin_Wizard {
             // Business info
             $settings = obm_get_settings();
             $settings['business_name'] = sanitize_text_field($_POST['business_name']);
-            $settings['brand_color'] = sanitize_hex_color($_POST['brand_color'] ?: '#2c5f2d');
+            $brand = sanitize_hex_color($_POST['brand_color'] ?? '') ?: '#2c5f2d';
+            $settings['brand_color'] = $brand;
             $settings['staff_label'] = sanitize_text_field($_POST['staff_label'] ?: 'Staff');
             $settings['duration_options'] = sanitize_text_field($_POST['duration_options']);
             update_option('obm_settings', $settings);
@@ -145,15 +147,25 @@ class OBM_Admin_Wizard {
         }
 
         if ($step === 2) {
+            // Skip path — don't overwrite previously-saved form/mapping settings
+            if (!empty($_POST['skip'])) {
+                wp_redirect($this->wizard_url(3));
+                exit;
+            }
             // Form selection and field mapping
             $settings = obm_get_settings();
-            $settings['elementor_form_id'] = sanitize_text_field($_POST['form_element_id'] ?? '');
-            $settings['elementor_post_id'] = intval($_POST['form_post_id'] ?? 0);
-            $mapping = [];
+            if (isset($_POST['form_element_id']) && $_POST['form_element_id'] !== '') {
+                $settings['elementor_form_id'] = sanitize_text_field($_POST['form_element_id']);
+            }
+            if (isset($_POST['form_post_id']) && $_POST['form_post_id'] !== '') {
+                $settings['elementor_post_id'] = intval($_POST['form_post_id']);
+            }
+            $mapping = isset($settings['field_mapping']) && is_array($settings['field_mapping']) ? $settings['field_mapping'] : [];
             $map_fields = ['name', 'email', 'phone', 'date', 'backup_date', 'guests', 'guests_under_6', 'message'];
             foreach ($map_fields as $f) {
-                $v = sanitize_text_field($_POST["map_{$f}"] ?? '');
-                if ($v) $mapping[$f] = $v;
+                if (!isset($_POST["map_{$f}"])) continue;
+                $v = sanitize_text_field($_POST["map_{$f}"]);
+                if ($v !== '') $mapping[$f] = $v;
             }
             $settings['field_mapping'] = $mapping;
             update_option('obm_settings', $settings);
@@ -235,12 +247,13 @@ class OBM_Admin_Wizard {
             <form method="post" action="<?php echo admin_url('admin-post.php'); ?>">
                 <input type="hidden" name="action" value="obm_wizard_save">
                 <input type="hidden" name="wizard_step" value="2">
+                <input type="hidden" name="skip" value="1">
                 <?php wp_nonce_field('obm_wizard_action'); ?>
                 <p><input type="submit" class="button button-primary button-hero" value="Skip &amp; Continue &rarr;"></p>
             </form>
         <?php else: ?>
             <?php
-            $selected_form = $_GET['form_idx'] ?? 0;
+            $selected_form = max(0, min(count($ctx['forms']) - 1, intval($_GET['form_idx'] ?? 0)));
             $form = $ctx['forms'][$selected_form];
             $auto_map = $this->auto_map_fields($form['fields']);
             ?>

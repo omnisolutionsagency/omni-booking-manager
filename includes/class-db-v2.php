@@ -1,7 +1,7 @@
 <?php
 /**
- * V2.0 Database additions - run once to add new tables/columns.
- * Called from OBM_DB::create_tables() or manually via wp eval.
+ * V2 schema upgrade. Idempotent — safe to re-run.
+ * Only bumps obm_db_version when every step succeeds.
  */
 class OBM_DB_V2 {
     public static function upgrade() {
@@ -10,101 +10,146 @@ class OBM_DB_V2 {
         $c = $wpdb->get_charset_collate();
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
-        // Add columns to leads table if missing
-        $cols = $wpdb->get_col("DESCRIBE {$p}leads", 0);
-        if (!in_array('stripe_invoice_id', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN stripe_invoice_id VARCHAR(255) DEFAULT '' AFTER google_event_id");
-        }
-        if (!in_array('stripe_payment_intent', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN stripe_payment_intent VARCHAR(255) DEFAULT '' AFTER stripe_invoice_id");
-        }
-        if (!in_array('waiver_status', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN waiver_status VARCHAR(20) DEFAULT 'pending' AFTER stripe_payment_intent");
-        }
-        if (!in_array('waiver_token', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN waiver_token VARCHAR(64) DEFAULT '' AFTER waiver_status");
-        }
-        if (!in_array('portal_token', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN portal_token VARCHAR(64) DEFAULT '' AFTER waiver_token");
-        }
-        if (!in_array('deposit_amount', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN deposit_amount DECIMAL(10,2) DEFAULT 0 AFTER payment_status");
-        }
-        if (!in_array('total_amount', $cols)) {
-            $wpdb->query("ALTER TABLE {$p}leads ADD COLUMN total_amount DECIMAL(10,2) DEFAULT 0 AFTER deposit_amount");
-        }
+        $errors = [];
 
-        // Add receive_digest to staff table if missing
-        $staff_cols = $wpdb->get_col("DESCRIBE {$p}staff", 0);
-        if (!in_array('receive_digest', $staff_cols)) {
-            $wpdb->query("ALTER TABLE {$p}staff ADD COLUMN receive_digest TINYINT DEFAULT 1 AFTER active");
-        }
+        // ---- Add columns to existing tables ----
+        self::add_column_if_missing("{$p}leads", 'stripe_invoice_id', "VARCHAR(255) DEFAULT ''", 'google_event_id', $errors);
+        self::add_column_if_missing("{$p}leads", 'stripe_payment_intent', "VARCHAR(255) DEFAULT ''", 'stripe_invoice_id', $errors);
+        self::add_column_if_missing("{$p}leads", 'waiver_status', "VARCHAR(20) DEFAULT 'pending'", 'stripe_payment_intent', $errors);
+        self::add_column_if_missing("{$p}leads", 'waiver_token', 'VARCHAR(64) DEFAULT NULL', 'waiver_status', $errors);
+        self::add_column_if_missing("{$p}leads", 'portal_token', 'VARCHAR(64) DEFAULT NULL', 'waiver_token', $errors);
+        self::add_column_if_missing("{$p}leads", 'deposit_amount', 'DECIMAL(10,2) DEFAULT 0', 'payment_status', $errors);
+        self::add_column_if_missing("{$p}leads", 'total_amount', 'DECIMAL(10,2) DEFAULT 0', 'deposit_amount', $errors);
+        self::add_column_if_missing("{$p}staff", 'receive_digest', 'TINYINT DEFAULT 1', 'active', $errors);
 
-        // Payments table
+        // ---- Create v2 tables ----
         dbDelta("CREATE TABLE {$p}payments (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            lead_id INT NOT NULL,
-            type VARCHAR(20) NOT NULL DEFAULT 'deposit',
-            amount DECIMAL(10,2) NOT NULL DEFAULT 0,
-            stripe_id VARCHAR(255) DEFAULT '',
-            status VARCHAR(20) DEFAULT 'pending',
-            refunded TINYINT DEFAULT 0,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            id int NOT NULL AUTO_INCREMENT,
+            lead_id int NOT NULL,
+            type varchar(20) NOT NULL DEFAULT 'deposit',
+            amount decimal(10,2) NOT NULL DEFAULT 0,
+            stripe_id varchar(255) DEFAULT '',
+            status varchar(20) DEFAULT 'pending',
+            refunded tinyint DEFAULT 0,
+            created_at datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY  (id),
+            KEY lead_id_status (lead_id, status),
+            KEY stripe_id (stripe_id)
         ) $c");
 
-        // Waivers table
         dbDelta("CREATE TABLE {$p}waivers (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            lead_id INT NOT NULL,
-            signature_data LONGTEXT,
-            signed_name VARCHAR(255) DEFAULT '',
-            signed_at DATETIME DEFAULT NULL,
-            ip_address VARCHAR(45) DEFAULT '',
-            waiver_text LONGTEXT,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            id int NOT NULL AUTO_INCREMENT,
+            lead_id int NOT NULL,
+            signature_data longtext,
+            signed_name varchar(255) DEFAULT '',
+            signed_at datetime DEFAULT NULL,
+            ip_address varchar(45) DEFAULT '',
+            waiver_text longtext,
+            signature_hash varchar(64) DEFAULT NULL,
+            created_at datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY  (id),
+            KEY lead_id (lead_id)
         ) $c");
 
-        // Email templates
         dbDelta("CREATE TABLE {$p}email_templates (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            slug VARCHAR(50) NOT NULL,
-            name VARCHAR(100) NOT NULL,
-            subject VARCHAR(255) NOT NULL,
-            body LONGTEXT NOT NULL,
-            trigger_event VARCHAR(50) DEFAULT '',
-            delay_days INT DEFAULT 0,
-            active TINYINT DEFAULT 1
+            id int NOT NULL AUTO_INCREMENT,
+            slug varchar(50) NOT NULL,
+            name varchar(100) NOT NULL,
+            subject varchar(255) NOT NULL,
+            body longtext NOT NULL,
+            trigger_event varchar(50) DEFAULT '',
+            delay_days int DEFAULT 0,
+            active tinyint DEFAULT 1,
+            PRIMARY KEY  (id),
+            UNIQUE KEY slug (slug)
         ) $c");
 
-        // Email log
         dbDelta("CREATE TABLE {$p}email_log (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            lead_id INT NOT NULL,
-            template_slug VARCHAR(50) DEFAULT '',
-            subject VARCHAR(255) DEFAULT '',
-            recipient VARCHAR(255) DEFAULT '',
-            status VARCHAR(20) DEFAULT 'sent',
-            sent_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            id int NOT NULL AUTO_INCREMENT,
+            lead_id int NOT NULL,
+            template_slug varchar(50) DEFAULT '',
+            subject varchar(255) DEFAULT '',
+            recipient varchar(190) DEFAULT '',
+            status varchar(20) DEFAULT 'sent',
+            sent_at datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY  (id),
+            KEY lead_id_slug (lead_id, template_slug),
+            KEY sent_at (sent_at)
         ) $c");
 
-        // SMS log
         dbDelta("CREATE TABLE {$p}sms_log (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            lead_id INT NOT NULL,
-            phone VARCHAR(100) DEFAULT '',
-            message TEXT,
-            status VARCHAR(20) DEFAULT 'sent',
-            twilio_sid VARCHAR(255) DEFAULT '',
-            sent_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            id int NOT NULL AUTO_INCREMENT,
+            lead_id int NOT NULL,
+            phone varchar(100) DEFAULT '',
+            message text,
+            status varchar(20) DEFAULT 'sent',
+            twilio_sid varchar(255) DEFAULT '',
+            sent_at datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY  (id),
+            KEY lead_id (lead_id)
         ) $c");
 
-        // Seed default email templates if empty
-        $count = $wpdb->get_var("SELECT COUNT(*) FROM {$p}email_templates");
-        if ($count == 0) {
+        // Backfill signature_hash column on legacy waiver rows (defensive: created before tamper protection)
+        self::add_column_if_missing("{$p}waivers", 'signature_hash', 'VARCHAR(64) DEFAULT NULL', 'waiver_text', $errors);
+
+        // ---- Data normalization ----
+        // Empty tokens → NULL so UNIQUE KEY can be added
+        $wpdb->query("UPDATE {$p}leads SET waiver_token = NULL WHERE waiver_token = ''");
+        $wpdb->query("UPDATE {$p}leads SET portal_token = NULL WHERE portal_token = ''");
+        // Zero-pad single-digit hour start_times so VARCHAR sorts chronologically
+        $wpdb->query("UPDATE {$p}leads SET start_time = CONCAT('0', start_time)
+                      WHERE start_time REGEXP '^[0-9]:[0-9]{2}$'");
+
+        // ---- Indexes (idempotent, after data is clean) ----
+        self::add_unique_if_missing("{$p}leads", 'waiver_token', 'waiver_token', $errors);
+        self::add_unique_if_missing("{$p}leads", 'portal_token', 'portal_token', $errors);
+        self::add_index_if_missing("{$p}leads", 'requested_date', 'requested_date', $errors);
+        self::add_index_if_missing("{$p}leads", 'status', 'status', $errors);
+        self::add_index_if_missing("{$p}leads", 'email', 'email', $errors);
+        self::add_index_if_missing("{$p}leads", 'staff_id', 'staff_id', $errors);
+        self::add_index_if_missing("{$p}payments", 'lead_id_status', 'lead_id, status', $errors);
+        self::add_index_if_missing("{$p}email_log", 'lead_id_slug', 'lead_id, template_slug', $errors);
+        self::add_unique_if_missing("{$p}email_templates", 'slug', 'slug', $errors);
+
+        // ---- Seed default email templates (race-safe: INSERT IGNORE relies on UNIQUE KEY slug) ----
+        if (!get_option('obm_templates_seeded')) {
             self::seed_templates();
+            update_option('obm_templates_seeded', 1);
         }
 
-        update_option('obm_db_version', '2.1.0');
+        if (empty($errors)) {
+            update_option('obm_db_version', '2.2.0');
+        } else {
+            error_log('OBM: V2 upgrade encountered errors: ' . implode('; ', $errors));
+        }
+    }
+
+    private static function add_column_if_missing($table, $col, $type, $after, &$errors) {
+        global $wpdb;
+        if (!$wpdb->get_var("SHOW TABLES LIKE '$table'")) return; // table doesn't exist yet
+        $cols = $wpdb->get_col("DESCRIBE `$table`", 0);
+        if (in_array($col, (array) $cols, true)) return;
+        $after_clause = $after ? "AFTER `$after`" : '';
+        $r = $wpdb->query("ALTER TABLE `$table` ADD COLUMN `$col` $type $after_clause");
+        if ($r === false) $errors[] = "ADD COLUMN $table.$col: " . $wpdb->last_error;
+    }
+
+    private static function add_index_if_missing($table, $name, $cols, &$errors) {
+        global $wpdb;
+        if (!$wpdb->get_var("SHOW TABLES LIKE '$table'")) return;
+        $existing = $wpdb->get_results("SHOW INDEX FROM `$table` WHERE Key_name = '$name'");
+        if (!empty($existing)) return;
+        $r = $wpdb->query("ALTER TABLE `$table` ADD INDEX `$name` ($cols)");
+        if ($r === false) $errors[] = "ADD INDEX $table.$name: " . $wpdb->last_error;
+    }
+
+    private static function add_unique_if_missing($table, $name, $cols, &$errors) {
+        global $wpdb;
+        if (!$wpdb->get_var("SHOW TABLES LIKE '$table'")) return;
+        $existing = $wpdb->get_results("SHOW INDEX FROM `$table` WHERE Key_name = '$name'");
+        if (!empty($existing)) return;
+        $r = $wpdb->query("ALTER TABLE `$table` ADD UNIQUE KEY `$name` ($cols)");
+        if ($r === false) $errors[] = "ADD UNIQUE $table.$name: " . $wpdb->last_error;
     }
 
     private static function seed_templates() {
@@ -153,9 +198,12 @@ class OBM_DB_V2 {
                 'delay_days' => 2,
             ],
         ];
-
         foreach ($templates as $t) {
-            $wpdb->insert($p . 'email_templates', $t);
+            $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO {$p}email_templates (slug, name, subject, body, trigger_event, delay_days, active)
+                 VALUES (%s, %s, %s, %s, %s, %d, 1)",
+                $t['slug'], $t['name'], $t['subject'], $t['body'], $t['trigger_event'], $t['delay_days']
+            ));
         }
     }
 }

@@ -13,6 +13,40 @@ class OBM_REST_API {
         return current_user_can('obm_manage_bookings');
     }
 
+    // ---------- shared validation helpers ----------
+    private static function valid_date($s) {
+        if (!is_string($s) || $s === '') return false;
+        $d = DateTime::createFromFormat('Y-m-d', $s);
+        return $d && $d->format('Y-m-d') === $s;
+    }
+    private static function valid_time($s) {
+        if (!is_string($s) || $s === '') return false;
+        // Accept H:i or HH:MM (24-hour). Reject ambiguous AM/PM-free strings.
+        return (bool) preg_match('/^([01]?\d|2[0-3]):[0-5]\d$/', $s);
+    }
+    private static function valid_status($s, array $allowed) {
+        return is_string($s) && in_array($s, $allowed, true);
+    }
+    private static function valid_payment_status($s) {
+        return self::valid_status($s, ['none', 'deposit', 'full', 'paid', 'refunded', 'failed']);
+    }
+    private static function valid_staff_id($id) {
+        $id = (int) $id;
+        if ($id === 0) return true; // 0 means unassigned
+        return (bool) OBM_DB::get_staff_member($id);
+    }
+    /**
+     * Returns true if (date, start_time, staff_id) is free for booking.
+     * $ignore_lead_id lets us skip the current lead when re-booking it.
+     */
+    public static function slot_is_available($date, $start_time, $staff_id, $ignore_lead_id = 0) {
+        global $wpdb;
+        $t = OBM_DB::get_prefix() . 'leads';
+        $sql = "SELECT id FROM $t WHERE status='booked' AND requested_date=%s AND start_time=%s AND staff_id=%d AND id <> %d LIMIT 1";
+        $row = $wpdb->get_var($wpdb->prepare($sql, $date, $start_time, (int) $staff_id, (int) $ignore_lead_id));
+        return empty($row);
+    }
+
     public function register_routes() {
         $ns = 'obm/v1';
         $perm = ['permission_callback' => [$this, 'check_permission']];
@@ -41,6 +75,25 @@ class OBM_REST_API {
         $args = [];
         if ($req->get_param('status')) $args['status'] = sanitize_text_field($req->get_param('status'));
         if ($req->get_param('month')) $args['month'] = sanitize_text_field($req->get_param('month'));
+
+        // Pagination — bounded so callers can't ask for the whole table.
+        $per_page = intval($req->get_param('per_page'));
+        if ($per_page <= 0) $per_page = 100;
+        $per_page = max(1, min(200, $per_page));
+
+        $page = intval($req->get_param('page'));
+        if ($page < 1) $page = 1;
+
+        $offset_param = $req->get_param('offset');
+        if ($offset_param !== null && $offset_param !== '') {
+            $offset = max(0, intval($offset_param));
+        } else {
+            $offset = ($page - 1) * $per_page;
+        }
+
+        $args['limit'] = $per_page;
+        $args['offset'] = $offset;
+
         $leads = OBM_DB::get_leads($args);
         $out = [];
         foreach ($leads as $l) {
@@ -53,23 +106,59 @@ class OBM_REST_API {
     }
 
     public function create_lead($req) {
+        $name = sanitize_text_field($req->get_param('name') ?? '');
+        if (empty($name)) return new WP_Error('missing_name', 'Name is required', ['status' => 400]);
+
+        $email = sanitize_email($req->get_param('email') ?? '');
+        if ($email && !is_email($email)) {
+            return new WP_Error('bad_email', 'Invalid email address', ['status' => 400]);
+        }
+
+        $requested_date = (string) ($req->get_param('requested_date') ?? '');
+        if ($requested_date !== '' && !self::valid_date($requested_date)) {
+            return new WP_Error('bad_date', 'requested_date must be YYYY-MM-DD', ['status' => 400]);
+        }
+        $backup_date = (string) ($req->get_param('backup_date') ?? '');
+        if ($backup_date !== '' && !self::valid_date($backup_date)) {
+            return new WP_Error('bad_date', 'backup_date must be YYYY-MM-DD', ['status' => 400]);
+        }
+        $start_time = (string) ($req->get_param('start_time') ?? '');
+        if ($start_time !== '' && !self::valid_time($start_time)) {
+            return new WP_Error('bad_time', 'start_time must be HH:MM (24-hour)', ['status' => 400]);
+        }
+
+        // Only `proposed` may be set on creation — booking transitions go through book_lead
+        $status = (string) ($req->get_param('status') ?? 'proposed');
+        if ($status !== 'proposed') {
+            return new WP_Error('bad_status', 'New leads must start as proposed', ['status' => 400]);
+        }
+
+        $payment_status = (string) ($req->get_param('payment_status') ?? 'none');
+        if (!self::valid_payment_status($payment_status)) {
+            return new WP_Error('bad_payment_status', 'Invalid payment_status', ['status' => 400]);
+        }
+
+        $staff_id = (int) ($req->get_param('staff_id') ?? 0);
+        if (!self::valid_staff_id($staff_id)) {
+            return new WP_Error('bad_staff', 'Unknown staff_id', ['status' => 400]);
+        }
+
         $data = [
-            'name' => sanitize_text_field($req->get_param('name') ?? ''),
-            'email' => sanitize_email($req->get_param('email') ?? ''),
+            'name' => $name,
+            'email' => $email,
             'phone' => sanitize_text_field($req->get_param('phone') ?? ''),
-            'requested_date' => sanitize_text_field($req->get_param('requested_date') ?? ''),
-            'backup_date' => sanitize_text_field($req->get_param('backup_date') ?? ''),
-            'start_time' => sanitize_text_field($req->get_param('start_time') ?? ''),
+            'requested_date' => $requested_date,
+            'backup_date' => $backup_date,
+            'start_time' => $start_time,
             'guests' => intval($req->get_param('guests') ?? 0),
             'guests_under_6' => intval($req->get_param('guests_under_6') ?? 0),
             'message' => sanitize_textarea_field($req->get_param('message') ?? ''),
             'notes' => sanitize_textarea_field($req->get_param('notes') ?? ''),
-            'status' => sanitize_text_field($req->get_param('status') ?? 'proposed'),
+            'status' => 'proposed',
             'service_duration' => sanitize_text_field($req->get_param('service_duration') ?? ''),
-            'payment_status' => sanitize_text_field($req->get_param('payment_status') ?? 'none'),
-            'staff_id' => intval($req->get_param('staff_id') ?? 0),
+            'payment_status' => $payment_status,
+            'staff_id' => $staff_id,
         ];
-        if (empty($data['name'])) return new WP_Error('missing_name', 'Name is required', ['status' => 400]);
         $lead_id = OBM_DB::insert_lead($data);
         if (!$lead_id) return new WP_Error('insert_failed', 'Failed to create', ['status' => 500]);
         $lead = OBM_DB::get_lead($lead_id);
@@ -93,46 +182,111 @@ class OBM_REST_API {
     }
 
     public function update_lead($req) {
-        $id = $req['id'];
+        $id = (int) $req['id'];
         $lead = OBM_DB::get_lead($id);
+        if (!$lead) return new WP_Error('not_found', 'Lead not found', ['status' => 404]);
         $data = [];
-        foreach (['notes', 'requested_date', 'start_time', 'service_duration', 'staff_id', 'payment_status'] as $f) {
-            $v = $req->get_param($f);
-            if ($v !== null) $data[$f] = sanitize_text_field($v);
+        if (($v = $req->get_param('notes')) !== null) {
+            $data['notes'] = sanitize_textarea_field($v);
+        }
+        if (($v = $req->get_param('requested_date')) !== null) {
+            if ($v !== '' && !self::valid_date($v)) return new WP_Error('bad_date', 'requested_date must be YYYY-MM-DD', ['status' => 400]);
+            $data['requested_date'] = (string) $v;
+        }
+        if (($v = $req->get_param('start_time')) !== null) {
+            if ($v !== '' && !self::valid_time($v)) return new WP_Error('bad_time', 'start_time must be HH:MM (24-hour)', ['status' => 400]);
+            $data['start_time'] = (string) $v;
+        }
+        if (($v = $req->get_param('service_duration')) !== null) {
+            $data['service_duration'] = sanitize_text_field($v);
+        }
+        if (($v = $req->get_param('staff_id')) !== null) {
+            $sid = (int) $v;
+            if (!self::valid_staff_id($sid)) return new WP_Error('bad_staff', 'Unknown staff_id', ['status' => 400]);
+            $data['staff_id'] = $sid;
+        }
+        if (($v = $req->get_param('payment_status')) !== null) {
+            if (!self::valid_payment_status((string) $v)) return new WP_Error('bad_payment_status', 'Invalid payment_status', ['status' => 400]);
+            $data['payment_status'] = (string) $v;
         }
         if (!empty($data)) OBM_DB::update_lead($id, $data);
         // Notify new staff if reassigned on a booked lead
-        if ($lead && isset($data['staff_id']) && $lead->status === 'booked' && $data['staff_id'] > 0 && $data['staff_id'] != $lead->staff_id) {
+        if (isset($data['staff_id']) && $lead->status === 'booked' && $data['staff_id'] > 0 && $data['staff_id'] != $lead->staff_id) {
             OBM_Admin_Staff::send_staff_assignment_email($id);
         }
         return $this->get_lead($req);
     }
 
     public function book_lead($req) {
-        $id = $req['id'];
+        $id = (int) $req['id'];
         $lead = OBM_DB::get_lead($id);
         if (!$lead) return new WP_Error('not_found', 'Not found', ['status' => 404]);
-        $data = ['status' => 'booked'];
-        foreach (['service_duration', 'staff_id', 'start_time', 'payment_status'] as $f) {
-            $v = $req->get_param($f);
-            if ($v !== null) $data[$f] = sanitize_text_field($v);
+
+        // Idempotent: re-booking an already-booked lead is a no-op (don't re-fire downstream)
+        if ($lead->status === 'booked') {
+            return rest_ensure_response(['status' => 'booked', 'changed' => false]);
         }
+
+        // Merge incoming overrides with current lead values, then validate together
+        $start_time = (string) ($req->get_param('start_time') ?? $lead->start_time);
+        $staff_id = (int) ($req->get_param('staff_id') ?? $lead->staff_id);
+        $service_duration = (string) ($req->get_param('service_duration') ?? $lead->service_duration);
+        $requested_date = (string) $lead->requested_date;
+        $payment_status = $req->get_param('payment_status');
+
+        if ($requested_date === '' || !self::valid_date($requested_date)) {
+            return new WP_Error('bad_date', 'Lead has no valid requested_date', ['status' => 400]);
+        }
+        if (!self::valid_time($start_time)) {
+            return new WP_Error('missing_start_time', 'start_time (HH:MM) is required to book', ['status' => 400]);
+        }
+        if ($service_duration === '') {
+            return new WP_Error('missing_duration', 'service_duration is required to book', ['status' => 400]);
+        }
+        if (!self::valid_staff_id($staff_id) || $staff_id === 0) {
+            return new WP_Error('bad_staff', 'A valid staff_id is required to book', ['status' => 400]);
+        }
+        if (OBM_DB::is_date_blocked($requested_date)) {
+            return new WP_Error('date_blocked', 'Requested date is blocked', ['status' => 409]);
+        }
+        if (!self::slot_is_available($requested_date, $start_time, $staff_id, $id)) {
+            return new WP_Error('slot_taken', 'Another booking already holds this date/time/staff slot', ['status' => 409]);
+        }
+
+        $data = [
+            'status' => 'booked',
+            'start_time' => $start_time,
+            'staff_id' => $staff_id,
+            'service_duration' => $service_duration,
+        ];
+        if ($payment_status !== null) {
+            if (!self::valid_payment_status((string) $payment_status)) {
+                return new WP_Error('bad_payment_status', 'Invalid payment_status', ['status' => 400]);
+            }
+            $data['payment_status'] = (string) $payment_status;
+        }
+
         $old_status = $lead->status;
         OBM_DB::update_lead($id, $data);
         $lead = OBM_DB::get_lead($id);
         $gcal = OBM_Google_Calendar::get_instance();
+        $calendar_synced = true;
         if ($gcal->is_connected() && $lead->google_event_id) {
             $staff = $lead->staff_id ? OBM_DB::get_staff_member($lead->staff_id) : null;
-            $gcal->update_event_booked($lead->google_event_id, $lead, $staff);
+            $r = $gcal->update_event_booked($lead->google_event_id, $lead, $staff);
+            $calendar_synced = (bool) $r;
         }
         do_action('obm_lead_status_changed', $id, $old_status, 'booked');
-        return rest_ensure_response(['status' => 'booked']);
+        return rest_ensure_response(['status' => 'booked', 'changed' => true, 'calendar_synced' => $calendar_synced]);
     }
 
     public function decline_lead($req) {
-        $id = $req['id'];
+        $id = (int) $req['id'];
         $lead = OBM_DB::get_lead($id);
         if (!$lead) return new WP_Error('not_found', 'Not found', ['status' => 404]);
+        if ($lead->status === 'declined') {
+            return rest_ensure_response(['status' => 'declined', 'changed' => false]);
+        }
         $old_status = $lead->status;
         OBM_DB::update_lead($id, ['status' => 'declined']);
         $gcal = OBM_Google_Calendar::get_instance();
@@ -141,13 +295,20 @@ class OBM_REST_API {
             OBM_DB::update_lead($id, ['google_event_id' => '']);
         }
         do_action('obm_lead_status_changed', $id, $old_status, 'declined');
-        return rest_ensure_response(['status' => 'declined']);
+        return rest_ensure_response(['status' => 'declined', 'changed' => true]);
     }
 
     public function complete_lead($req) {
-        $id = $req['id'];
+        $id = (int) $req['id'];
         $lead = OBM_DB::get_lead($id);
         if (!$lead) return new WP_Error('not_found', 'Not found', ['status' => 404]);
+        // Only booked leads may be completed
+        if ($lead->status === 'completed') {
+            return rest_ensure_response(['status' => 'completed', 'changed' => false]);
+        }
+        if ($lead->status !== 'booked') {
+            return new WP_Error('bad_transition', 'Only booked leads can be completed', ['status' => 409]);
+        }
         $old_status = $lead->status;
         OBM_DB::update_lead($id, ['status' => 'completed']);
         $gcal = OBM_Google_Calendar::get_instance();
@@ -155,7 +316,7 @@ class OBM_REST_API {
             $gcal->update_event_completed($lead->google_event_id, $lead);
         }
         do_action('obm_lead_status_changed', $id, $old_status, 'completed');
-        return rest_ensure_response(['status' => 'completed']);
+        return rest_ensure_response(['status' => 'completed', 'changed' => true]);
     }
 
     // Integration REST actions
@@ -167,7 +328,17 @@ class OBM_REST_API {
 
     public function send_email($req) {
         if (!class_exists('OBM_Integration_Emails')) return new WP_Error('inactive', 'Emails not active', ['status' => 400]);
+        $lead = OBM_DB::get_lead($req['id']);
+        if (!$lead) return new WP_Error('not_found', 'Lead not found', ['status' => 404]);
         $slug = sanitize_text_field($req->get_param('template'));
+        if ($slug === '') return new WP_Error('bad_template', 'template is required', ['status' => 400]);
+        $allowed = [];
+        foreach (OBM_Integration_Emails::get_instance()->get_templates() as $t) {
+            if (isset($t->slug)) $allowed[] = $t->slug;
+        }
+        if (!in_array($slug, $allowed, true)) {
+            return new WP_Error('bad_template', 'Unknown template', ['status' => 400]);
+        }
         $r = OBM_Integration_Emails::get_instance()->send_template($slug, $req['id']);
         return $r ? rest_ensure_response(['sent' => true]) : new WP_Error('failed', 'Failed to send', ['status' => 500]);
     }
@@ -175,8 +346,15 @@ class OBM_REST_API {
     public function send_sms($req) {
         if (!class_exists('OBM_Integration_SMS')) return new WP_Error('inactive', 'SMS not active', ['status' => 400]);
         $lead = OBM_DB::get_lead($req['id']);
-        if (!$lead || empty($lead->phone)) return new WP_Error('no_phone', 'No phone', ['status' => 400]);
+        if (!$lead) return new WP_Error('not_found', 'Lead not found', ['status' => 404]);
+        if (empty($lead->phone)) return new WP_Error('no_phone', 'No phone', ['status' => 400]);
         $msg = sanitize_textarea_field($req->get_param('message'));
+        if ($msg === '' || $msg === null) {
+            return new WP_Error('empty_message', 'message is required', ['status' => 400]);
+        }
+        if (strlen($msg) > 1600) {
+            return new WP_Error('message_too_long', 'message exceeds 1600 character limit', ['status' => 400]);
+        }
         $r = OBM_Integration_SMS::get_instance()->send($lead->phone, $msg, $req['id']);
         return $r ? rest_ensure_response(['sent' => true]) : new WP_Error('failed', 'Failed to send', ['status' => 500]);
     }
@@ -184,9 +362,16 @@ class OBM_REST_API {
     public function send_invoice($req) {
         if (!class_exists('OBM_Integration_Stripe')) return new WP_Error('inactive', 'Stripe not active', ['status' => 400]);
         $lead = OBM_DB::get_lead($req['id']);
-        if (!$lead) return new WP_Error('not_found', 'Not found', ['status' => 404]);
+        if (!$lead) return new WP_Error('not_found', 'Lead not found', ['status' => 404]);
+        if (empty($lead->email)) return new WP_Error('no_email', 'No email on lead', ['status' => 400]);
         $amount = floatval($req->get_param('amount'));
+        if ($amount <= 0) {
+            return new WP_Error('bad_amount', 'amount must be greater than 0', ['status' => 400]);
+        }
         $type = sanitize_text_field($req->get_param('type') ?: 'deposit');
+        if (!in_array($type, ['deposit', 'balance', 'full'], true)) {
+            return new WP_Error('bad_type', 'type must be one of deposit|balance|full', ['status' => 400]);
+        }
         $url = OBM_Integration_Stripe::get_instance()->create_payment_link($lead, $amount, $type);
         if ($url) {
             $biz = obm_get('business_name', get_bloginfo('name'));
@@ -245,11 +430,12 @@ class OBM_REST_API {
     }
 
     public function get_stats($req) {
+        $counts = OBM_DB::get_stats();
         return rest_ensure_response([
-            'proposed' => count(OBM_DB::get_leads(['status' => 'proposed'])),
-            'booked' => count(OBM_DB::get_leads(['status' => 'booked'])),
-            'declined' => count(OBM_DB::get_leads(['status' => 'declined'])),
-            'completed' => count(OBM_DB::get_leads(['status' => 'completed'])),
+            'proposed' => isset($counts['proposed']) ? (int) $counts['proposed'] : 0,
+            'booked' => isset($counts['booked']) ? (int) $counts['booked'] : 0,
+            'declined' => isset($counts['declined']) ? (int) $counts['declined'] : 0,
+            'completed' => isset($counts['completed']) ? (int) $counts['completed'] : 0,
         ]);
     }
 

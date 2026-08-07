@@ -18,17 +18,57 @@ class OBM_Integration_SMS {
     private function get_from() { return get_option('obm_twilio_from', ''); }
 
     public function send($to, $message, $lead_id = 0) {
+        // Bug D: Consent gate — refuse if consent is required and lead hasn't opted in.
+        if (get_option('obm_sms_require_consent', 0)) {
+            $opted_in = false;
+            if ($lead_id) {
+                global $wpdb;
+                $leads_table = OBM_DB::get_prefix() . 'leads';
+                // Check column exists; if not, treat as not opted in.
+                $col = $wpdb->get_var($wpdb->prepare(
+                    "SHOW COLUMNS FROM {$leads_table} LIKE %s", 'sms_opt_in'
+                ));
+                if ($col) {
+                    $opted_in = (int) $wpdb->get_var($wpdb->prepare(
+                        "SELECT sms_opt_in FROM {$leads_table} WHERE id=%d", $lead_id
+                    )) === 1;
+                }
+            }
+            if (!$opted_in) {
+                error_log('OBM SMS: consent required but lead ' . intval($lead_id) . ' has not opted in; refusing send.');
+                return false;
+            }
+        }
+
         $sid = $this->get_sid();
         $token = $this->get_token();
         $from = $this->get_from();
         if (empty($sid) || empty($token) || empty($from)) return false;
 
-        $to = preg_replace('/[^0-9+]/', '', $to);
-        if (strlen($to) === 10) $to = '+1' . $to;
-        if ($to[0] !== '+') $to = '+' . $to;
+        // Bug A: Strict phone normalization to E.164.
+        $raw = trim((string) $to);
+        $had_plus = (isset($raw[0]) && $raw[0] === '+');
+        if ($had_plus) $raw = substr($raw, 1);
+        $digits = preg_replace('/\D+/', '', $raw);
+
+        if ($had_plus) {
+            $candidate = $digits;
+        } elseif (strlen($digits) === 10) {
+            $candidate = '1' . $digits;
+        } else {
+            error_log('OBM SMS: rejected phone "' . $to . '" — not a recognizable E.164 or 10-digit US/CA number.');
+            return false;
+        }
+
+        if (!preg_match('/^[1-9]\d{6,14}$/', $candidate)) {
+            error_log('OBM SMS: rejected phone "' . $to . '" — failed E.164 validation.');
+            return false;
+        }
+        $to = '+' . $candidate;
 
         $url = "https://api.twilio.com/2010-04-01/Accounts/{$sid}/Messages.json";
         $response = wp_remote_post($url, [
+            'timeout' => 15, // Bug B
             'headers' => [
                 'Authorization' => 'Basic ' . base64_encode("{$sid}:{$token}"),
             ],
@@ -41,11 +81,21 @@ class OBM_Integration_SMS {
 
         $success = false;
         $twilio_sid = '';
-        if (!is_wp_error($response)) {
+        $status = 'failed';
+        // Bug E: Capture failure detail (Twilio error code/message or WP_Error code).
+        if (is_wp_error($response)) {
+            $err_code = $response->get_error_code();
+            $status = 'failed:' . ($err_code ? sanitize_text_field($err_code) : 'wp_error');
+        } else {
+            $http_code = (int) wp_remote_retrieve_response_code($response);
             $body = json_decode(wp_remote_retrieve_body($response), true);
-            if (isset($body['sid'])) {
+            if ($http_code >= 200 && $http_code < 300 && isset($body['sid'])) {
                 $success = true;
                 $twilio_sid = $body['sid'];
+                $status = 'sent';
+            } else {
+                $twilio_err = isset($body['code']) ? $body['code'] : $http_code;
+                $status = 'failed:' . sanitize_text_field((string) $twilio_err);
             }
         }
 
@@ -54,7 +104,7 @@ class OBM_Integration_SMS {
             'lead_id' => $lead_id,
             'phone' => $to,
             'message' => $message,
-            'status' => $success ? 'sent' : 'failed',
+            'status' => $status,
             'twilio_sid' => $twilio_sid,
             'sent_at' => current_time('mysql'),
         ]);
@@ -132,9 +182,13 @@ class OBM_Integration_SMS {
 
     public function save_settings() {
         check_admin_referer('obm_sms_settings_action');
-        update_option('obm_twilio_sid', sanitize_text_field($_POST['twilio_sid']));
-        update_option('obm_twilio_token', sanitize_text_field($_POST['twilio_token']));
-        update_option('obm_twilio_from', sanitize_text_field($_POST['twilio_from']));
+        // Bug C: Twilio credentials should not autoload.
+        update_option('obm_twilio_sid', sanitize_text_field($_POST['twilio_sid']), false);
+        update_option('obm_twilio_token', sanitize_text_field($_POST['twilio_token']), false);
+        update_option('obm_twilio_from', sanitize_text_field($_POST['twilio_from']), false);
+
+        // Bug D: consent gate option.
+        update_option('obm_sms_require_consent', isset($_POST['sms_require_consent']) ? 1 : 0);
 
         $auto = [
             'on_booked' => isset($_POST['auto_on_booked']) ? 1 : 0,
@@ -155,6 +209,7 @@ class OBM_Integration_SMS {
     public function render_settings() {
         $templates = $this->get_templates();
         $auto = get_option('obm_sms_automation', []);
+        $require_consent = get_option('obm_sms_require_consent', 0);
         ?>
         <div class="wrap obm-wrap">
         <h1>SMS Notifications</h1>
@@ -171,6 +226,10 @@ class OBM_Integration_SMS {
             <tr><th>Auth Token</th><td><input type="password" name="twilio_token" value="<?php echo esc_attr($this->get_token()); ?>" class="regular-text"></td></tr>
             <tr><th>From Number</th><td><input type="text" name="twilio_from" value="<?php echo esc_attr($this->get_from()); ?>" class="regular-text" placeholder="+1234567890">
                 <p class="description">Your Twilio phone number (must be SMS-enabled)</p></td></tr>
+            <tr><th>Require Consent</th><td>
+                <label><input type="checkbox" name="sms_require_consent" value="1" <?php checked(!empty($require_consent)); ?>> Require explicit opt-in before sending</label>
+                <p class="description">Refuse outbound SMS unless the lead has opted in (sms_opt_in column on obm_leads — set manually for now).</p>
+            </td></tr>
             </table>
 
             <hr>

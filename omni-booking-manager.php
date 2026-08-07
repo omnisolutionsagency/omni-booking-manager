@@ -46,9 +46,10 @@ class OBM_Plugin {
     }
     public function maybe_upgrade() {
         $db_ver = get_option('obm_db_version', '1.0.0');
-        if (version_compare($db_ver, '2.1.0', '<')) {
+        if (version_compare($db_ver, '2.2.0', '<')) {
             OBM_DB_V2::upgrade();
         }
+        OBM_PWA::maybe_flush_rules();
     }
     public function init() {
         OBM_Role::setup();

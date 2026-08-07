@@ -10,36 +10,97 @@ class OBM_Admin_Add_Booking {
     }
     public function handle_add() {
         check_admin_referer('obm_add_booking_action');
-        $fields = ['name', 'email', 'phone', 'requested_date', 'start_time', 'backup_date', 'message', 'notes'];
-        $data = [];
-        foreach ($fields as $f) $data[$f] = sanitize_text_field($_POST[$f] ?? '');
-        $data['guests'] = intval($_POST['guests'] ?? 0);
-        $data['guests_under_6'] = intval($_POST['guests_under_6'] ?? 0);
-        $data['status'] = sanitize_text_field($_POST['status'] ?? 'proposed');
-        $data['service_duration'] = sanitize_text_field($_POST['service_duration'] ?? '');
-        $data['payment_status'] = sanitize_text_field($_POST['payment_status'] ?? 'none');
-        $data['staff_id'] = intval($_POST['staff_id'] ?? 0);
-        $data['email'] = sanitize_email($_POST['email'] ?? '');
-        $data['message'] = sanitize_textarea_field($_POST['message'] ?? '');
-        $data['notes'] = sanitize_textarea_field($_POST['notes'] ?? '');
+        if (!current_user_can('obm_manage_bookings')) wp_die('Unauthorized');
+
+        $name = sanitize_text_field($_POST['name'] ?? '');
+        $email = sanitize_email($_POST['email'] ?? '');
+        $phone = sanitize_text_field($_POST['phone'] ?? '');
+        $requested_date = sanitize_text_field($_POST['requested_date'] ?? '');
+        $backup_date = sanitize_text_field($_POST['backup_date'] ?? '');
+        $start_time = sanitize_text_field($_POST['start_time'] ?? '');
+        $status = sanitize_text_field($_POST['status'] ?? 'proposed');
+        $staff_id = intval($_POST['staff_id'] ?? 0);
+        $service_duration = sanitize_text_field($_POST['service_duration'] ?? '');
+        $payment_status = sanitize_text_field($_POST['payment_status'] ?? 'none');
+
+        // Validate
+        if ($name === '') { wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=name_required')); exit; }
+        if ($email !== '' && !is_email($email)) { wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_email')); exit; }
+        $check_date = DateTime::createFromFormat('Y-m-d', $requested_date);
+        if (!$check_date || $check_date->format('Y-m-d') !== $requested_date) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_date')); exit;
+        }
+        if ($backup_date !== '') {
+            $bd = DateTime::createFromFormat('Y-m-d', $backup_date);
+            if (!$bd || $bd->format('Y-m-d') !== $backup_date) {
+                wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_backup_date')); exit;
+            }
+        }
+        if ($start_time !== '' && !preg_match('/^([01]?\d|2[0-3]):[0-5]\d$/', $start_time)) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_time')); exit;
+        }
+        if (!in_array($status, ['proposed', 'booked'], true)) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_status')); exit;
+        }
+        if ($staff_id !== 0 && !OBM_DB::get_staff_member($staff_id)) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_staff')); exit;
+        }
+        if ($status === 'booked') {
+            if ($start_time === '' || $service_duration === '' || $staff_id === 0) {
+                wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=booked_requires_fields')); exit;
+            }
+            if (OBM_DB::is_date_blocked($requested_date)) {
+                wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=date_blocked')); exit;
+            }
+            if (!OBM_REST_API::slot_is_available($requested_date, $start_time, $staff_id)) {
+                wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=slot_taken')); exit;
+            }
+        }
+        if (!in_array($payment_status, ['none', 'deposit', 'full', 'paid', 'refunded', 'failed'], true)) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=bad_payment_status')); exit;
+        }
+
+        $data = [
+            'name' => $name,
+            'email' => $email,
+            'phone' => $phone,
+            'requested_date' => $requested_date,
+            'backup_date' => $backup_date,
+            'start_time' => $start_time,
+            'guests' => intval($_POST['guests'] ?? 0),
+            'guests_under_6' => intval($_POST['guests_under_6'] ?? 0),
+            'status' => $status,
+            'service_duration' => $service_duration,
+            'payment_status' => $payment_status,
+            'staff_id' => $staff_id,
+            'message' => sanitize_textarea_field($_POST['message'] ?? ''),
+            'notes' => sanitize_textarea_field($_POST['notes'] ?? ''),
+        ];
+
         $lead_id = OBM_DB::insert_lead($data);
-        if ($lead_id) {
+        if (!$lead_id) {
+            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error&detail=insert_failed'));
+            exit;
+        }
+
+        $gcal = OBM_Google_Calendar::get_instance();
+        if ($gcal->is_connected()) {
             $lead = OBM_DB::get_lead($lead_id);
-            $gcal = OBM_Google_Calendar::get_instance();
-            if ($gcal->is_connected()) {
-                $event = $gcal->create_event($lead);
-                if ($event && isset($event['id'])) {
-                    OBM_DB::update_lead($lead_id, ['google_event_id' => $event['id']]);
-                }
-                if ($data['status'] === 'booked' && $lead->google_event_id) {
+            $event = $gcal->create_event($lead);
+            if ($event && isset($event['id'])) {
+                OBM_DB::update_lead($lead_id, ['google_event_id' => $event['id']]);
+                // Re-fetch so the booked-event update sees the just-persisted event ID
+                $lead = OBM_DB::get_lead($lead_id);
+                if ($status === 'booked') {
                     $staff = $lead->staff_id ? OBM_DB::get_staff_member($lead->staff_id) : null;
-                    $gcal->update_event_booked($lead->google_event_id, $lead, $staff);
+                    $gcal->update_event_booked($event['id'], $lead, $staff);
                 }
             }
-            wp_redirect(admin_url('admin.php?page=obm-dashboard&msg=booking_added'));
-        } else {
-            wp_redirect(admin_url('admin.php?page=obm-add-booking&msg=error'));
         }
+        if ($status === 'booked') {
+            do_action('obm_lead_status_changed', $lead_id, 'proposed', 'booked');
+        }
+        wp_redirect(admin_url('admin.php?page=obm-dashboard&msg=booking_added'));
         exit;
     }
     public function render() {

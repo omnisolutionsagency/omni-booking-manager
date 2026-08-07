@@ -1,0 +1,18 @@
+# Normalize all text to LF in the repo and on checkout.
+# Prevents CRLF churn between Windows dev (Local) and the Linux host,
+# which previously made every file look fully rewritten in diffs.
+* text=auto eol=lf
+
+*.php text eol=lf
+*.js  text eol=lf
+*.css text eol=lf
+*.md  text eol=lf
+*.json text eol=lf
+*.sql text eol=lf
+
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.gz  binary

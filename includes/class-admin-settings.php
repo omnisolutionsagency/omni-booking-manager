@@ -16,8 +16,16 @@ class OBM_Admin_Settings {
     public function handle_oauth() {
         if (!isset($_GET['page']) || $_GET['page'] !== 'obm-settings') return;
         if (!isset($_GET['obm_oauth']) || !isset($_GET['code'])) return;
+        // CSRF: must be an admin AND the state must match what we issued
+        if (!current_user_can('manage_options')) {
+            wp_die('Unauthorized', 'OAuth callback', ['response' => 403]);
+        }
         $gcal = OBM_Google_Calendar::get_instance();
-        if ($gcal->handle_oauth_callback($_GET['code'])) {
+        $state = isset($_GET['state']) ? (string) $_GET['state'] : '';
+        if (!$gcal->verify_oauth_state($state)) {
+            wp_die('Invalid OAuth state. Please retry the connect flow.', 'OAuth callback', ['response' => 400]);
+        }
+        if ($gcal->handle_oauth_callback(sanitize_text_field(wp_unslash($_GET['code'])))) {
             add_action('admin_notices', function () {
                 echo '<div class="notice notice-success"><p>Google Calendar connected!</p></div>';
             });
@@ -26,15 +34,16 @@ class OBM_Admin_Settings {
 
     public function handle_save() {
         check_admin_referer('obm_settings_action');
-        update_option('obm_google_client_id', sanitize_text_field($_POST['client_id']));
-        update_option('obm_google_client_secret', sanitize_text_field($_POST['client_secret']));
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+        update_option('obm_google_client_id', sanitize_text_field($_POST['client_id'] ?? ''));
+        update_option('obm_google_client_secret', sanitize_text_field($_POST['client_secret'] ?? ''));
         // Also save general settings if present
         if (isset($_POST['business_name'])) {
             $settings = obm_get_settings();
             $settings['business_name'] = sanitize_text_field($_POST['business_name']);
-            $settings['brand_color'] = sanitize_hex_color($_POST['brand_color'] ?: '#2c5f2d');
-            $settings['staff_label'] = sanitize_text_field($_POST['staff_label']);
-            $settings['duration_options'] = sanitize_text_field($_POST['duration_options']);
+            $settings['brand_color'] = sanitize_hex_color($_POST['brand_color'] ?? '') ?: '#2c5f2d';
+            $settings['staff_label'] = sanitize_text_field($_POST['staff_label'] ?? '');
+            $settings['duration_options'] = sanitize_text_field($_POST['duration_options'] ?? '');
             update_option('obm_settings', $settings);
         }
         wp_redirect(admin_url('admin.php?page=obm-settings&msg=saved'));
@@ -43,6 +52,7 @@ class OBM_Admin_Settings {
 
     public function handle_disconnect() {
         check_admin_referer('obm_settings_action');
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
         delete_option('obm_google_access_token');
         delete_option('obm_google_refresh_token');
         delete_option('obm_google_token_expires');
@@ -86,9 +96,22 @@ class OBM_Admin_Settings {
 
     public function handle_set_calendar() {
         check_admin_referer('obm_settings_action');
-        update_option('obm_google_calendar_id', sanitize_text_field($_POST['calendar_id']));
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+        update_option('obm_google_calendar_id', sanitize_text_field($_POST['calendar_id'] ?? ''));
         wp_redirect(admin_url('admin.php?page=obm-settings&msg=calendar_set'));
         exit;
+    }
+
+    /** Map known msg slugs to human-readable strings (prevents notice-message phishing). */
+    private static function msg_label($key) {
+        $messages = [
+            'saved' => 'settings saved',
+            'disconnected' => 'Google Calendar disconnected',
+            'calendar_set' => 'calendar selected',
+            'wizard_complete' => 'setup wizard completed',
+            'booking_added' => 'booking added',
+        ];
+        return $messages[$key] ?? '';
     }
 
     public function render() {
@@ -118,9 +141,11 @@ class OBM_Admin_Settings {
         </nav>
         <div style="margin-top:15px;">
 
-        <?php if (isset($_GET['msg']) && $tab !== 'wizard'): ?>
-        <div class="notice notice-success"><p>Settings <?php echo esc_html($_GET['msg']); ?>.</p></div>
-        <?php endif; ?>
+        <?php if (isset($_GET['msg']) && $tab !== 'wizard'):
+            $msg_label = self::msg_label(sanitize_key($_GET['msg']));
+            if ($msg_label !== ''): ?>
+        <div class="notice notice-success"><p><?php echo esc_html(ucfirst($msg_label)); ?>.</p></div>
+        <?php endif; endif; ?>
 
         <?php if ($tab === 'general'): ?>
         <form method="post" action="<?php echo admin_url('admin-post.php'); ?>">

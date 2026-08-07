@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="<?php echo esc_attr($brand_color); ?>">
 <title><?php echo esc_html($biz_name); ?></title>
-<link rel="manifest" href="<?php echo OBM_PLUGIN_URL; ?>app/manifest.php">
+<link rel="manifest" href="<?php echo esc_url(home_url('/booking-app/manifest.json')); ?>">
 <style>
 *{margin:0;padding:0;box-sizing:border-box;}
 :root{--brand:<?php echo esc_attr($brand_color); ?>;--dark:#1a1a2e;--card:#fff;--bg:#f0f2f5;--text:#333;--muted:#888;--yellow:#f0c040;--red:#cc3333;--blue:#4a90d9;}
@@ -122,6 +122,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 </nav>
 <script>
 const API="<?php echo esc_js($api); ?>";
+const AJAX="<?php echo esc_js(admin_url('admin-ajax.php')); ?>";
 const NONCE="<?php echo esc_js($nonce); ?>";
 const H={"X-WP-Nonce":NONCE,"Content-Type":"application/json"};
 const STAFF_LABEL="<?php echo esc_js($staff_label); ?>";
@@ -130,13 +131,30 @@ let leads=[],staff=[],curFilter="",calMonth="",CFG={};
 
 async function api(path,opts={}){
     const r=await fetch(API+path,{headers:H,credentials:"same-origin",...opts});
+    if(!r.ok){
+        let m="HTTP "+r.status;
+        try{const j=await r.json();if(j&&j.message)m=j.message;}catch(_){}
+        throw new Error(m);
+    }
     return r.json();
 }
+function showInitError(msg){
+    document.getElementById("lead-list").innerHTML=
+        '<div class="loading" style="color:var(--red);padding:24px;">'+
+        '<div style="font-weight:600;margin-bottom:8px;">Unable to load app</div>'+
+        '<div style="font-size:13px;margin-bottom:12px;">'+esc(msg||"Network error")+'</div>'+
+        '<button class="btn btn-secondary" style="width:auto;padding:8px 18px;" onclick="init()">Retry</button>'+
+        '</div>';
+}
 async function init(){
-    [leads,staff,CFG]=await Promise.all([api("leads"),api("staff"),api("config")]);
-    loadStats();renderLeads();populateAddForm();
-    calMonth=new Date().toISOString().slice(0,7);
-    loadCalendar();
+    try{
+        [leads,staff,CFG]=await Promise.all([api("leads"),api("staff"),api("config")]);
+        loadStats();renderLeads();populateAddForm();
+        calMonth=new Date().toISOString().slice(0,7);
+        loadCalendar();
+    }catch(e){
+        showInitError(e&&e.message?e.message:"Could not reach the server. Please check your connection.");
+    }
 }
 async function loadStats(){
     const s=await api("stats");
@@ -144,7 +162,7 @@ async function loadStats(){
         `<div class="stat-box ${k}"><span class="num">${s[k]}</span><span class="lbl">${k}</span></div>`
     ).join("");
     const t=s.proposed+s.booked+s.declined+s.completed;
-    const btns=[["",'All ('+t+')"'],["proposed","Proposed"],["booked","Booked"],["declined","Declined"]];
+    const btns=[["","All ("+t+")"],["proposed","Proposed"],["booked","Booked"],["declined","Declined"]];
     document.getElementById("filters").innerHTML=btns.map(b=>
         `<button class="filter-btn ${curFilter===b[0]?"active":""}" onclick="setFilter('${b[0]}')">${b[1]}</button>`
     ).join("");
@@ -210,7 +228,10 @@ function openDetail(id){
     // Waiver
     if(I.waivers){
         const ws=l.waiver_status||'';
-        if(ws==='signed') intHtml+=`<div class="detail-row" style="display:flex;align-items:center;gap:8px;"><span style="color:green;font-weight:600;">&#10003; Waiver Signed</span><a href="${API.replace('/wp-json/obm/v1/','/wp-admin/admin-ajax.php')}?action=obm_download_waiver&lead_id=${l.id}" target="_blank" class="btn btn-secondary" style="width:auto;padding:6px 14px;margin:0;font-size:13px;">Download PDF</a></div>`;
+        if(ws==='signed'){
+            const waiverUrl=AJAX+"?action=obm_download_waiver&lead_id="+encodeURIComponent(l.id)+"&_wpnonce="+encodeURIComponent(NONCE);
+            intHtml+=`<div class="detail-row" style="display:flex;align-items:center;gap:8px;"><span style="color:green;font-weight:600;">&#10003; Waiver Signed</span><a href="${waiverUrl}" target="_blank" class="btn btn-secondary" style="width:auto;padding:6px 14px;margin:0;font-size:13px;">Download PDF</a></div>`;
+        }
         else intHtml+=`<div class="detail-row"><button class="btn btn-secondary" id="btn-waiver" onclick="sendAction(${l.id},'send-waiver',this)">${ws==='pending'?'Resend Waiver':'Send Waiver'}</button>${ws==='pending'?'<small style="color:#d63638;">Sent — awaiting signature</small>':''}</div>`;
     }
 
@@ -278,6 +299,7 @@ async function updateField(id,field,val){
     const body={};body[field]=val;
     await api("leads/"+id,{method:"PATCH",body:JSON.stringify(body)});
     leads=await api("leads");
+    loadStats();renderLeads();
 }
 async function saveNotes(id){
     const n=document.getElementById("d-notes").value;
@@ -419,7 +441,7 @@ async function submitNewBooking(){
     }catch(e){alert("Error creating booking.");}
     btn.disabled=false;btn.textContent="Add Booking";
 }
-if("serviceWorker" in navigator){navigator.serviceWorker.register("<?php echo OBM_PLUGIN_URL; ?>app/sw.js");}
+if("serviceWorker" in navigator){navigator.serviceWorker.register("<?php echo esc_js(home_url('/booking-app/sw.js')); ?>",{scope:"/booking-app/"}).catch(function(){});}
 init();
 </script>
 </body></html>
