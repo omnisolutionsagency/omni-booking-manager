@@ -108,10 +108,33 @@ class OBM_DB {
         return $s;
     }
 
-    public static function get_leads($args = []) {
+    /**
+     * Sort keys callers may request, mapped to real ORDER BY clauses.
+     *
+     * Keys are part of the public REST contract — never interpolate a caller
+     * value into SQL, always look it up here. `id` is appended as a stable
+     * tiebreaker so paging can't repeat or skip rows when two leads share a
+     * timestamp or booking date.
+     */
+    public static function get_orderby_map() {
+        return [
+            // Newest enquiry first. Default for list views: a lead that just
+            // arrived must be visible without hunting for its booking date.
+            'date_of_entry' => 'created_at',
+            'booking_date'  => 'requested_date',
+            'name'          => 'name',
+        ];
+    }
+
+    /**
+     * Build the shared WHERE clause for lead queries.
+     *
+     * Each fragment is prepared individually and the assembled string is passed
+     * straight to get_results()/get_var() — do NOT run the result through
+     * prepare() again.
+     */
+    private static function build_leads_where($args) {
         global $wpdb;
-        $t = self::get_prefix() . 'leads';
-        $sql = "SELECT * FROM $t";
         $where = [];
         if (!empty($args['status'])) {
             $where[] = $wpdb->prepare("status=%s", $args['status']);
@@ -126,8 +149,42 @@ class OBM_DB {
                 $where[] = $wpdb->prepare("waiver_status=%s", $args['waiver_status']);
             }
         }
-        if (!empty($where)) $sql .= ' WHERE ' . implode(' AND ', $where);
-        $sql .= ' ORDER BY requested_date ASC, start_time ASC';
+        // Free-text search across the fields staff actually search by.
+        if (isset($args['search']) && trim((string) $args['search']) !== '') {
+            $like = '%' . $wpdb->esc_like(trim((string) $args['search'])) . '%';
+            $where[] = $wpdb->prepare(
+                '(name LIKE %s OR email LIKE %s OR phone LIKE %s)',
+                $like, $like, $like
+            );
+        }
+        return $where ? ' WHERE ' . implode(' AND ', $where) : '';
+    }
+
+    public static function get_leads($args = []) {
+        global $wpdb;
+        $t = self::get_prefix() . 'leads';
+        $sql = "SELECT * FROM $t" . self::build_leads_where($args);
+
+        // ---- ORDER BY (allowlisted) ----
+        $map = self::get_orderby_map();
+        $key = isset($args['orderby']) ? (string) $args['orderby'] : '';
+        if (isset($map[$key])) {
+            $col = $map[$key];
+            $dir = (isset($args['order']) && strtoupper((string) $args['order']) === 'ASC') ? 'ASC' : 'DESC';
+            // Zero/NULL booking dates are data errors, not "earliest" bookings —
+            // keep them off the top of the list whichever direction we sort.
+            if ($col === 'requested_date') {
+                $sql .= " ORDER BY (requested_date IS NULL OR requested_date='0000-00-00') ASC,"
+                      . " requested_date $dir, start_time $dir, id DESC";
+            } else {
+                $sql .= " ORDER BY $col $dir, id DESC";
+            }
+        } else {
+            // Legacy/default: chronological by booking date. Used by the
+            // calendar and any caller that doesn't ask for something else.
+            $sql .= ' ORDER BY requested_date ASC, start_time ASC, id DESC';
+        }
+
         if (!empty($args['limit'])) {
             $sql .= $wpdb->prepare(' LIMIT %d', $args['limit']);
             if (isset($args['offset']) && (int) $args['offset'] > 0) {
@@ -135,6 +192,13 @@ class OBM_DB {
             }
         }
         return $wpdb->get_results($sql);
+    }
+
+    /** Total rows matching the same filters, for pagination headers. */
+    public static function count_leads($args = []) {
+        global $wpdb;
+        $t = self::get_prefix() . 'leads';
+        return (int) $wpdb->get_var("SELECT COUNT(*) FROM $t" . self::build_leads_where($args));
     }
 
     /**

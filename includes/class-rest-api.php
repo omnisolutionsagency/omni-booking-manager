@@ -76,10 +76,25 @@ class OBM_REST_API {
         if ($req->get_param('status')) $args['status'] = sanitize_text_field($req->get_param('status'));
         if ($req->get_param('month')) $args['month'] = sanitize_text_field($req->get_param('month'));
 
+        // Search across name / email / phone.
+        $search = $req->get_param('search');
+        if ($search !== null && trim((string) $search) !== '') {
+            $args['search'] = sanitize_text_field($search);
+        }
+
+        // Sort. Unknown keys fall through to the DB layer's default rather than
+        // erroring, so an old client can't be broken by a renamed sort key.
+        $orderby = (string) $req->get_param('orderby');
+        if ($orderby === '') $orderby = 'date_of_entry';   // newest enquiry first
+        $args['orderby'] = $orderby;
+        $args['order'] = strtoupper((string) $req->get_param('order')) === 'ASC' ? 'ASC' : 'DESC';
+
         // Pagination — bounded so callers can't ask for the whole table.
+        // Default is deliberately high: the app fetches the list in one call and
+        // a low cap silently hides recent leads past the cut-off.
         $per_page = intval($req->get_param('per_page'));
-        if ($per_page <= 0) $per_page = 100;
-        $per_page = max(1, min(200, $per_page));
+        if ($per_page <= 0) $per_page = 500;
+        $per_page = max(1, min(1000, $per_page));
 
         $page = intval($req->get_param('page'));
         if ($page < 1) $page = 1;
@@ -94,6 +109,7 @@ class OBM_REST_API {
         $args['limit'] = $per_page;
         $args['offset'] = $offset;
 
+        $total = OBM_DB::count_leads($args);
         $leads = OBM_DB::get_leads($args);
         $out = [];
         foreach ($leads as $l) {
@@ -102,7 +118,21 @@ class OBM_REST_API {
             $r['staff_name'] = $s ? $s->name : '';
             $out[] = $r;
         }
-        return rest_ensure_response($out);
+        // Expose totals so a client can tell "that's all of them" from
+        // "the server truncated the list".
+        $response = rest_ensure_response($out);
+        $response->header('X-WP-Total', (int) $total);
+        $response->header('X-WP-TotalPages', $per_page > 0 ? (int) ceil($total / $per_page) : 1);
+        return $response;
+    }
+
+    /** Sort keys the client may offer, surfaced via /config. */
+    public function get_sort_options() {
+        return [
+            ['key' => 'date_of_entry', 'label' => 'Date Received'],
+            ['key' => 'booking_date',  'label' => 'Booking Date'],
+            ['key' => 'name',          'label' => 'Name'],
+        ];
     }
 
     public function create_lead($req) {
@@ -462,6 +492,7 @@ class OBM_REST_API {
             'integrations' => $active,
             'email_templates' => $email_templates,
             'default_deposit' => floatval(get_option('obm_stripe_deposit_amount', 50)),
+            'sort_options' => $this->get_sort_options(),
         ]);
     }
 }
