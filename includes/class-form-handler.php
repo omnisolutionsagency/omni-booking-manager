@@ -91,8 +91,24 @@ class OBM_Form_Handler {
                 "Lead {$name} requested a BLOCKED date: {$requested_date}\nEmail: {$email}\nPhone: {$phone}\nNo calendar event was created.");
         }
         $subj = "{$biz} - New Inquiry: {$name}";
-        $body = "Name: {$name}\nEmail: {$email}\nPhone: {$phone}\n";
-        $body .= "Date: {$requested_date}\nGuests: {$data['guests']}\n";
+        // Every form field, so the notice matches what the customer submitted
+        $start_display = $start_time !== '' ? date('g:i A', strtotime($start_time)) : '';
+        $rows = [
+            'Name' => $name,
+            'Email' => $email,
+            'Phone' => $phone,
+            'Date' => (string) $requested_date,
+            'Backup Date' => (string) $backup_date,
+            'Number of Guests' => $data['guests'],
+            'Guests under 6' => $data['guests_under_6'],
+            'Desired Start Time' => $start_display,
+            'Desired Duration' => $duration,
+        ];
+        $body = '';
+        foreach ($rows as $label => $value) {
+            $body .= "{$label}: {$value}\n";
+        }
+        $body .= "\nMessage:\n{$data['message']}\n";
         wp_mail($admin_email, $subj, $body);
     }
 
